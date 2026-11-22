@@ -20,9 +20,10 @@
 //! ```
 //!
 //! Modules:
-//! - [`session`]: [`AppServerSession`] (`start` / `run_turn` / `stop`) and [`run`].
+//! - [`session`]: [`AppServerSession`] (`start` / `run_turn` / `run_turn_steerable` / `stop`) and [`run`].
 //! - [`protocol`]: request builders, response matching, approval / input-required classification.
 //! - [`event`]: [`CodexEvent`], [`CodexEventKind`], [`EventSink`].
+//! - [`inbox`]: [`Inbox`] and [`Command`], the operator's messages to a running turn.
 //! - [`tokens`]: token-usage and rate-limit extraction, [`TokenAccumulator`].
 //! - [`dynamic_tool`]: [`DynamicToolHandler`] and result normalization.
 //! - [`launch`]: workspace cwd validation, launch command construction, [`RemoteLauncher`].
@@ -33,6 +34,7 @@
 pub mod dynamic_tool;
 pub mod error;
 pub mod event;
+pub mod inbox;
 pub mod launch;
 pub mod protocol;
 pub mod session;
@@ -44,6 +46,7 @@ pub use error::{Blocker, CodexError, InvalidWorkspaceCwd};
 pub use event::{
     CodexEvent, CodexEventData, CodexEventKind, EventFilter, EventSink, StreamMessage,
 };
+pub use inbox::{Command, Inbox, InboxClosed, InboxSender};
 pub use launch::RemoteLauncher;
 pub use session::{
     AppServerSession, DEFAULT_STOP_GRACE, EgressRoute, StartOptions, TurnOutcome, run,

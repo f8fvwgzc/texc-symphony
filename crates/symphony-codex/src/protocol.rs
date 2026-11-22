@@ -87,6 +87,29 @@ pub fn turn_start_request(
     })
 }
 
+/// The `turn/steer` request: adds `text` to the active turn. The server refuses it unless
+/// `expected_turn_id` is still the active turn.
+pub fn turn_steer_request(id: i64, thread_id: &str, expected_turn_id: &str, text: &str) -> Value {
+    json!({
+        "method": "turn/steer",
+        "id": id,
+        "params": {
+            "threadId": thread_id,
+            "expectedTurnId": expected_turn_id,
+            "input": [{"type": "text", "text": text}],
+        },
+    })
+}
+
+/// The `turn/interrupt` request: the turn then completes with status `interrupted`.
+pub fn turn_interrupt_request(id: i64, thread_id: &str, turn_id: &str) -> Value {
+    json!({
+        "method": "turn/interrupt",
+        "id": id,
+        "params": {"threadId": thread_id, "turnId": turn_id},
+    })
+}
+
 /// A response to a server-initiated request; `id` is echoed exactly as received.
 pub fn response(id: &Value, result: Value) -> Value {
     json!({"id": id, "result": result})
@@ -263,6 +286,30 @@ mod tests {
         assert_eq!(
             thread_start_request(&json!({}), "workspace-write", "/w", vec![])["params"]["dynamicTools"],
             json!([])
+        );
+    }
+
+    #[test]
+    fn steer_and_interrupt_requests_name_the_active_turn() {
+        assert_eq!(
+            turn_steer_request(7, "thread-1", "turn-2", "also add tests"),
+            json!({
+                "method": "turn/steer",
+                "id": 7,
+                "params": {
+                    "threadId": "thread-1",
+                    "expectedTurnId": "turn-2",
+                    "input": [{"type": "text", "text": "also add tests"}],
+                },
+            })
+        );
+        assert_eq!(
+            turn_interrupt_request(8, "thread-1", "turn-2"),
+            json!({
+                "method": "turn/interrupt",
+                "id": 8,
+                "params": {"threadId": "thread-1", "turnId": "turn-2"},
+            })
         );
     }
 

@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use symphony_codex::{CodexError, EventSink, StartOptions, TurnOutcome};
+use symphony_codex::{CodexError, EventSink, Inbox, StartOptions, TurnOutcome};
 use symphony_core::Issue;
 use symphony_core::config::{BackendKind, BackendSettings};
 
@@ -64,6 +64,29 @@ pub trait AgentSession: Send {
         issue: &Issue,
         events: &EventSink,
     ) -> Result<TurnOutcome, CodexError>;
+
+    /// [`Self::run_turn`] that lets the operator talk to the turn while it runs: commands sent to
+    /// `inbox` are delivered live where [`Self::can_steer`] is true, and commands the backend
+    /// could not deliver are put back in the inbox for the caller to run as the next turn.
+    ///
+    /// The default does not steer: it ignores the inbox, so its commands wait for the caller to
+    /// drain it between turns.
+    async fn run_turn_steerable(
+        &mut self,
+        prompt: &str,
+        issue: &Issue,
+        events: &EventSink,
+        inbox: &mut Inbox,
+    ) -> Result<TurnOutcome, CodexError> {
+        let _ = inbox;
+        self.run_turn(prompt, issue, events).await
+    }
+
+    /// Whether [`Self::run_turn_steerable`] delivers commands during a turn (`true`), or they
+    /// wait for the next one (`false`, the default).
+    fn can_steer(&self) -> bool {
+        false
+    }
 
     /// OS pid of a long-lived agent process (recorded so a restarted Symphony can stop it), if
     /// the backend keeps one between turns.
