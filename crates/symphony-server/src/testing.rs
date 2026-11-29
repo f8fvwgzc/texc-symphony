@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tokio::sync::watch;
 
-use crate::control::{ControlPlane, StateError, Unavailable};
+use crate::control::{ControlPlane, SendOutcome, StateError, Unavailable};
 use crate::view::{IssueView, PauseState, RefreshAccepted, StateView};
 
 /// A [`ControlPlane`] that serves whatever state it was last given (Elixir test
@@ -37,6 +37,10 @@ struct Inner {
     /// Task ids passed to `cancel_task` / `unblock_task`.
     cancelled: Vec<i64>,
     unblocked: Vec<i64>,
+    /// `(id, text, interrupt)` passed to `send_task_message`.
+    messages: Vec<(i64, String, bool)>,
+    /// What `send_task_message` returns (default: not running).
+    send_outcome: Result<SendOutcome, Unavailable>,
 }
 
 impl StaticControlPlane {
@@ -54,6 +58,11 @@ impl StaticControlPlane {
                 paused: None,
                 cancelled: Vec::new(),
                 unblocked: Vec::new(),
+                messages: Vec::new(),
+                send_outcome: Ok(SendOutcome {
+                    delivered: false,
+                    live: false,
+                }),
             }),
             state_calls: AtomicUsize::new(0),
             issue_calls: AtomicUsize::new(0),
@@ -124,6 +133,16 @@ impl StaticControlPlane {
     /// Task ids unblocked through the control plane so far.
     pub fn unblocked_tasks(&self) -> Vec<i64> {
         self.lock().unblocked.clone()
+    }
+
+    /// Sets what [`ControlPlane::send_task_message`] returns.
+    pub fn set_send_outcome(&self, outcome: Result<SendOutcome, Unavailable>) {
+        self.lock().send_outcome = outcome;
+    }
+
+    /// `(id, text, interrupt)` of the messages sent through the control plane so far.
+    pub fn sent_messages(&self) -> Vec<(i64, String, bool)> {
+        self.lock().messages.clone()
     }
 
     /// The kill switch reason, `None` while released.
@@ -214,6 +233,17 @@ impl ControlPlane for StaticControlPlane {
         inner.refresh?;
         inner.unblocked.push(id);
         Ok(())
+    }
+
+    async fn send_task_message(
+        &self,
+        id: i64,
+        text: String,
+        interrupt: bool,
+    ) -> Result<SendOutcome, Unavailable> {
+        let mut inner = self.lock();
+        inner.messages.push((id, text, interrupt));
+        inner.send_outcome
     }
 
     fn backend_names(&self) -> Option<Vec<String>> {

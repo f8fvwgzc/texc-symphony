@@ -90,6 +90,8 @@ pub enum Action {
     CancelTask,
     /// Unblock (re-queue) a task.
     UnblockTask,
+    /// Send an operator message into a running task (`POST /api/v1/tasks/{id}/message`).
+    SendMessage,
     /// Pause or resume dispatch.
     Pause,
     /// Ask the orchestrator to poll now (`POST /api/v1/refresh`).
@@ -528,6 +530,7 @@ fn action_for(method: &Method, path: &str) -> Action {
         "/api/v1/tasks" if post => Action::CreateTask,
         _ if post && path.ends_with("/cancel") => Action::CancelTask,
         _ if post && path.ends_with("/unblock") => Action::UnblockTask,
+        _ if post && path.ends_with("/message") => Action::SendMessage,
         "/api/v1/tasks" | "/api/v1/tasks/plan" => Action::ReadTasks,
         _ if task_id_of(path).is_some() => Action::ReadTasks,
         _ => Action::ReadState,

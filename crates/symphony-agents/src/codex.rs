@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use symphony_codex::{
-    AppServerSession, CodexError, EventSink, Inbox, StartOptions, TurnOutcome,
-};
+use symphony_codex::{AppServerSession, CodexError, EventSink, Inbox, StartOptions, TurnOutcome};
 use symphony_core::config::BackendSettings;
 use symphony_core::config::llm::{CODEX_LLM_KEY_ENV, CODEX_LLM_PROVIDER};
 use symphony_core::{EnvSource, Issue, ProcessEnv, Settings};

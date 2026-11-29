@@ -656,8 +656,10 @@ impl AppServerSession {
                 return result;
             }
         }
-        // The silence deadline moves only when the server speaks: a command must not keep a
-        // stuck turn alive, and `Transport::next` restarts its deadline on every call.
+        // The silence deadline is `last_activity + wait`, where the activity is the server
+        // speaking: a command wake leaves it untouched (a steered operator must not keep a stuck
+        // turn alive), and it only restarts once we finish reacting to a server line, so a slow
+        // tool call is not counted against the next line's window.
         let mut deadline = Instant::now() + wait;
         loop {
             // Both branches are cancel-safe: a dropped `next` loses no line (`recv` and
@@ -678,7 +680,6 @@ impl AppServerSession {
                 Wake::Incoming(Incoming::Exit(status)) => return Err(CodexError::PortExit(status)),
                 Wake::Incoming(Incoming::Line(line)) => line,
             };
-            deadline = Instant::now() + wait;
             let payload = match serde_json::from_str::<Value>(&line) {
                 Ok(payload) => payload,
                 Err(_) => {
@@ -686,6 +687,8 @@ impl AppServerSession {
                     if line.trim_start().starts_with('{') {
                         events.emit(self.stream_event(CodexEventData::Malformed { raw: line }));
                     }
+                    // Reacting to this line counted as activity; restart the silence window.
+                    deadline = Instant::now() + wait;
                     continue;
                 }
             };
@@ -693,6 +696,9 @@ impl AppServerSession {
             if let Step::Done(result) = self.handle_message(message, issue, events).await {
                 return result;
             }
+            // The server spoke and we have finished reacting (a tool call may have taken most of
+            // `wait`); the window for its *next* line starts now, not when this line arrived.
+            deadline = Instant::now() + wait;
         }
     }
 
@@ -769,9 +775,7 @@ impl AppServerSession {
             let request =
                 protocol::turn_interrupt_request(id, &self.thread_id, &self.steering.turn_id);
             self.transport.send(&request).await;
-            self.steering
-                .outstanding
-                .insert(id, Outstanding::Interrupt);
+            self.steering.outstanding.insert(id, Outstanding::Interrupt);
             self.steering.interrupt_requested = true;
             // Its text is the next turn's prompt, whether or not the interrupt works.
             self.steering.undelivered.push(command);
@@ -828,12 +832,8 @@ impl AppServerSession {
 
     /// The accepted steer as a `turn/steer` notification (the request without its id).
     fn steer_notification(&self, command: &OperatorCommand) -> CodexEventData {
-        let mut payload = protocol::turn_steer_request(
-            0,
-            &self.thread_id,
-            &self.steering.turn_id,
-            &command.text,
-        );
+        let mut payload =
+            protocol::turn_steer_request(0, &self.thread_id, &self.steering.turn_id, &command.text);
         if let Some(map) = payload.as_object_mut() {
             map.remove("id");
         }

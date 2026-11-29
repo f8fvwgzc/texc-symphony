@@ -27,7 +27,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use symphony_core::task::{MAX_TASK_PROMPT_BYTES, valid_branch, valid_repo_url};
 use symphony_store::{
@@ -93,6 +93,27 @@ struct CreateLimits {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Unblock {
     message: Option<String>,
+}
+
+/// Body of `POST /api/v1/tasks/{id}/message`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendMessage {
+    /// The message to deliver into the running task's turn.
+    text: String,
+    /// `false` (default): steer the active turn. `true`: interrupt it and run the text as the
+    /// next turn.
+    #[serde(default)]
+    interrupt: bool,
+}
+
+/// Body of a `200` response to `POST /api/v1/tasks/{id}/message`.
+#[derive(Debug, Serialize)]
+pub(crate) struct SendResult {
+    /// The message was queued for the running task.
+    delivered: bool,
+    /// The backend delivered it to the active turn live (`false`: applied as the next turn).
+    live: bool,
 }
 
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -341,6 +362,46 @@ pub(crate) async fn unblock(
     };
     let _ = tokio::time::timeout(app.config.refresh_timeout, app.control.unblock_task(id)).await;
     Ok(Json(task))
+}
+
+/// `POST /api/v1/tasks/{id}/message` with `{"text": "...", "interrupt": false}`: delivers an
+/// operator message into a running task. `200 {delivered, live}` when running,
+/// `409 task_not_running` when the task has no active run, `404 task_not_found` when unknown.
+pub(crate) async fn message(
+    State(app): State<AppState>,
+    id: Result<Path<String>, PathRejection>,
+    body: Result<Json<SendMessage>, JsonRejection>,
+) -> Result<Json<SendResult>, ApiError> {
+    let id = task_id(id)?;
+    let request = json_body(body)?;
+    let text = request.text;
+    if text.trim().is_empty() {
+        return Err(invalid("text must not be empty"));
+    }
+    if text.len() > MAX_TASK_PROMPT_BYTES {
+        return Err(invalid("text must be at most 262144 bytes"));
+    }
+    // Distinguishes an unknown task (404) from a known one with no active run (409 below).
+    let store = enabled_store(&app)?;
+    if store.get_task(id).await?.is_none() {
+        return Err(ApiError::TaskNotFound);
+    }
+    let outcome = match tokio::time::timeout(
+        app.config.refresh_timeout,
+        app.control.send_task_message(id, text, request.interrupt),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) | Err(_) => return Err(ApiError::OrchestratorUnavailable),
+    };
+    if !outcome.delivered {
+        return Err(ApiError::TaskNotRunning);
+    }
+    Ok(Json(SendResult {
+        delivered: outcome.delivered,
+        live: outcome.live,
+    }))
 }
 
 /// One open task stream.

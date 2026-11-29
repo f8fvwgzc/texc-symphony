@@ -35,6 +35,42 @@ impl Orchestrator<'_> {
                     task.result = Some(result);
                 }
             }
+            WorkerMessage::Steerable { run_id, can_steer } => {
+                if let Some((_, entry)) = self.state.running.by_run_mut(run_id) {
+                    entry.can_steer = can_steer;
+                }
+            }
+        }
+    }
+
+    /// Delivers an operator message to running task `id` through its inbox (see
+    /// [`crate::handle::RuntimeCommand::SendMessage`]). Never blocks and never logs the text.
+    pub(crate) fn send_task_message(
+        &mut self,
+        id: i64,
+        text: String,
+        interrupt: bool,
+    ) -> SendMessageOutcome {
+        let issue_id = task_issue_id(id);
+        let Some(entry) = self.state.running.get(&issue_id) else {
+            return SendMessageOutcome::NotRunning;
+        };
+        let Some(sender) = entry.task_inbox.as_ref() else {
+            // A running entry without an inbox is not a steerable task run.
+            return SendMessageOutcome::NotRunning;
+        };
+        match sender.send(OperatorCommand { text, interrupt }) {
+            Ok(()) => {
+                tracing::info!(
+                    "Delivered an operator message to task issue_id={issue_id} interrupt={interrupt} live={}",
+                    entry.can_steer
+                );
+                SendMessageOutcome::Delivered {
+                    live: entry.can_steer,
+                }
+            }
+            // The worker dropped its inbox: the run is winding down.
+            Err(_) => SendMessageOutcome::Gone,
         }
     }
 

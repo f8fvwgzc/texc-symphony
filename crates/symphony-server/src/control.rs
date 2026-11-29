@@ -45,6 +45,18 @@ impl StateError {
 #[error("orchestrator_unavailable")]
 pub struct Unavailable;
 
+/// Outcome of delivering an operator message to a task (see
+/// [`ControlPlane::send_task_message`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendOutcome {
+    /// `true` when a run of the task was active and the message was queued for it; `false` when no
+    /// run is active (the caller returns `409 task_not_running`).
+    pub delivered: bool,
+    /// `true` when the backend delivers the message to the active turn (steer); `false` when it
+    /// is applied as the next turn (non-steerable backends).
+    pub live: bool,
+}
+
 /// What the HTTP server needs from the orchestrator.
 ///
 /// Implementations should answer quickly but do not need their own timeouts: the server wraps
@@ -94,6 +106,19 @@ pub trait ControlPlane: Send + Sync + 'static {
 
     /// Lets a re-queued blocked task run again (releases its claim and polls now).
     async fn unblock_task(&self, _id: i64) -> Result<(), Unavailable> {
+        Err(Unavailable)
+    }
+
+    /// Delivers operator `text` into running task `id`: `interrupt = false` steers the active
+    /// turn, `true` redirects it to the next one. `delivered = false` (the task is not running) is
+    /// a normal outcome the caller maps to `409 task_not_running`, not an error. The default
+    /// reports the orchestrator as unavailable.
+    async fn send_task_message(
+        &self,
+        _id: i64,
+        _text: String,
+        _interrupt: bool,
+    ) -> Result<SendOutcome, Unavailable> {
         Err(Unavailable)
     }
 

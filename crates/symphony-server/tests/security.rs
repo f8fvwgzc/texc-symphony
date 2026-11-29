@@ -158,6 +158,31 @@ async fn an_authorizer_denies_one_action_while_the_rest_work() {
 }
 
 #[tokio::test]
+async fn an_authorizer_can_deny_sending_a_message() {
+    let harness =
+        authz(Auth::token(TOKEN).with_authorizer(Arc::new(DenyAction(Action::SendMessage))));
+    // Creating a task is still allowed: only SendMessage is denied.
+    let (status, _, body) = status_and_json(
+        &harness,
+        post_task(&[("authorization", &bearer())], r#"{"prompt":"work"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["id"].as_i64().unwrap();
+    // The message route maps to Action::SendMessage, so it is forbidden.
+    let message = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/tasks/{id}/message"))
+        .header("content-type", "application/json")
+        .header("authorization", bearer())
+        .body(Body::from(r#"{"text":"go"}"#))
+        .unwrap();
+    let (status, _, body) = status_and_json(&harness, message).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, envelope("forbidden", "Not authorized"));
+}
+
+#[tokio::test]
 async fn the_authenticated_identity_becomes_the_task_owner() {
     let harness = authz(Auth::custom(Arc::new(NamedToken("alice"))));
     let (status, _, body) = status_and_json(

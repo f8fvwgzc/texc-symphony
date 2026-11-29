@@ -37,6 +37,18 @@ pub enum RuntimeCommand {
         /// Acknowledgement.
         reply: oneshot::Sender<()>,
     },
+    /// Deliver an operator message into a running task's active turn (steer) or redirect it
+    /// (`interrupt`).
+    SendMessage {
+        /// Task id.
+        id: i64,
+        /// The message text.
+        text: String,
+        /// `false`: steer the active turn. `true`: interrupt it and run the text as the next turn.
+        interrupt: bool,
+        /// Where the message ended up.
+        reply: oneshot::Sender<SendMessageOutcome>,
+    },
     /// Engage (`paused: true`) or release the kill switch.
     SetPaused {
         /// Engage or release.
@@ -49,6 +61,21 @@ pub enum RuntimeCommand {
     /// Test-only: make the orchestrator task panic (exercises the supervisor).
     #[cfg(test)]
     Crash,
+}
+
+/// Where a [`RuntimeCommand::SendMessage`] ended up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendMessageOutcome {
+    /// The task is running and the message was queued for its turn. `live` is `true` when the
+    /// backend delivers it to the active turn (steer); `false` when it is applied as the next turn.
+    Delivered {
+        /// Whether the backend steers the active turn live.
+        live: bool,
+    },
+    /// No run of this task is active (queued, blocked, or unknown): nothing was delivered.
+    NotRunning,
+    /// The run is ending and no longer reads its inbox: the message was not delivered.
+    Gone,
 }
 
 /// `snapshot` failures (`:timeout` / `:unavailable`).
@@ -146,6 +173,9 @@ impl RuntimeHandle {
                     RuntimeCommand::UnblockTask { reply, .. } => {
                         let _ = reply.send(());
                     }
+                    RuntimeCommand::SendMessage { reply, .. } => {
+                        let _ = reply.send(SendMessageOutcome::NotRunning);
+                    }
                     RuntimeCommand::SetPaused {
                         paused,
                         reason,
@@ -234,6 +264,24 @@ impl RuntimeHandle {
     pub async fn unblock_task(&self, id: i64) -> Result<(), RefreshError> {
         self.call(|reply| RuntimeCommand::UnblockTask { id, reply })
             .await
+    }
+
+    /// Delivers an operator message into running task `id`: `interrupt = false` steers the active
+    /// turn, `true` redirects it to the next one. The outcome says whether it was delivered and
+    /// whether it reached the turn live.
+    pub async fn send_task_message(
+        &self,
+        id: i64,
+        text: String,
+        interrupt: bool,
+    ) -> Result<SendMessageOutcome, RefreshError> {
+        self.call(|reply| RuntimeCommand::SendMessage {
+            id,
+            text,
+            interrupt,
+            reply,
+        })
+        .await
     }
 
     async fn call<T>(

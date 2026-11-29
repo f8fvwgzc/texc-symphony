@@ -59,7 +59,8 @@ info:
     `{"error": {"code": "<machine code>", "message": "<human text>"}}`. Codes:
     `not_found`, `method_not_allowed`, `issue_not_found`, `orchestrator_unavailable`,
     `run_not_found`, `invalid_parameter`, `store_disabled`, `request_failed`, `unauthorized`,
-    `host_not_allowed`, `origin_not_allowed`, `task_not_found`, `task_conflict`.
+    `host_not_allowed`, `origin_not_allowed`, `task_not_found`, `task_conflict`,
+    `task_not_running`.
     `GET /api/v1/state` never fails with an error status: snapshot failures are reported inside a
     `200` body (`snapshot_timeout`, `snapshot_unavailable`).
   license:
@@ -532,6 +533,45 @@ paths:
               example:
                 error: { code: task_conflict, message: 'task 3 is running; only blocked or failed tasks can be unblocked' }
         '503': { $ref: '#/components/responses/StoreDisabled' }
+
+  /api/v1/tasks/{id}/message:
+    post:
+      tags: [tasks]
+      operationId: sendTaskMessage
+      summary: Send a message into a running task
+      description: >-
+        Delivers an operator message into a running task's Codex turn. With `interrupt: false`
+        (the default) the message steers the active turn; with `interrupt: true` it interrupts the
+        turn and runs the text as the next one. Backends that cannot steer apply the message as the
+        next turn instead (`live: false`). A task with no active run answers `409 task_not_running`.
+      parameters: [{ $ref: '#/components/parameters/TaskId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskMessage' }
+      responses:
+        '200':
+          description: The message was delivered to the running task.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskMessageResult' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/TaskNotFound' }
+        '409':
+          description: The task is not running, so nothing was delivered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: task_not_running, message: 'Task is not running' }
+        '503':
+          description: Store disabled, or the orchestrator is unavailable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
   /api/v1/tasks/{id}/events:
     get:
@@ -1257,6 +1297,22 @@ components:
       additionalProperties: false
       properties:
         message: { type: [string, 'null'], description: 'Operator reply appended to the prompt.' }
+
+    TaskMessage:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 262144, description: 'The message to deliver into the running turn.' }
+        interrupt: { type: boolean, default: false, description: '`false`: steer the active turn. `true`: interrupt it and run the text as the next turn.' }
+
+    TaskMessageResult:
+      type: object
+      additionalProperties: false
+      required: [delivered, live]
+      properties:
+        delivered: { type: boolean, description: 'The message was queued for the running task.' }
+        live: { type: boolean, description: 'The backend delivered it to the active turn live; `false` when it is applied as the next turn.' }
 
     Task:
       type: object

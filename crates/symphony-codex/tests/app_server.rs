@@ -1576,7 +1576,8 @@ async fn dropping_a_session_kills_the_process_group() {
 const STEER_HANDSHAKE: &str = "1 {\"id\":1,\"result\":{}}\n\
      3 {\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-s\"}}}\n\
      4 {\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-s\"}}}\n";
-const COMPLETED: &str = "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}";
+const COMPLETED: &str =
+    "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}";
 
 fn command(text: &str, interrupt: bool) -> Command {
     Command {
@@ -1635,10 +1636,9 @@ async fn a_steer_during_the_turn_reaches_the_server_and_the_turn_completes() {
         "{STEER_HANDSHAKE}5 {{\"method\":\"item/agentMessage/delta\",\"params\":{{}}}}\n\
          5 {{\"id\":4,\"result\":{{\"turnId\":\"turn-s\"}}}}\n5 {COMPLETED}\n"
     );
-    let mut session =
-        AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
-            .await
-            .unwrap();
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
     let (sender, mut inbox) = Inbox::channel();
     let mut events = Events::new();
     let outcome = steered_turn(&mut session, &mut events, &mut inbox, async || {
@@ -1691,10 +1691,9 @@ async fn a_refused_steer_is_requeued_not_lost_and_not_logged() {
         "{STEER_HANDSHAKE}5 {{\"id\":4,\"error\":{{\"code\":-32600,\"message\":\"no active turn\"}}}}\n\
          5 {COMPLETED}\n"
     );
-    let mut session =
-        AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
-            .await
-            .unwrap();
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
     let (sender, mut inbox) = Inbox::channel();
     let mut events = Events::new();
     steered_turn(&mut session, &mut events, &mut inbox, async || {
@@ -1710,10 +1709,7 @@ async fn a_refused_steer_is_requeued_not_lost_and_not_logged() {
         vec![("hunter2 do it".to_owned(), false)]
     );
     // No steer event: the message was not delivered.
-    assert_eq!(
-        kinds(&events.drain()),
-        vec![CodexEventKind::TurnCompleted]
-    );
+    assert_eq!(kinds(&events.drain()), vec![CodexEventKind::TurnCompleted]);
     let logs = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
     // (Log capture can miss lines when parallel tests race on tracing's callsite cache, so only
     // the absence of the text is asserted.)
@@ -1729,10 +1725,9 @@ async fn a_steer_answered_after_the_turn_ended_is_still_requeued() {
         "{STEER_HANDSHAKE}5 {COMPLETED}\n\
          5 {{\"id\":4,\"error\":{{\"code\":-32600,\"message\":\"no active turn\"}}}}\n"
     );
-    let mut session =
-        AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
-            .await
-            .unwrap();
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
     let (sender, mut inbox) = Inbox::channel();
     let mut events = Events::new();
     steered_turn(&mut session, &mut events, &mut inbox, async || {
@@ -1752,10 +1747,9 @@ async fn an_interrupting_message_interrupts_the_turn_and_is_left_for_the_next_on
         "{STEER_HANDSHAKE}5 {{\"id\":4,\"result\":{{}}}}\n\
          5 {{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"turn-s\",\"status\":\"interrupted\"}}}}}}\n"
     );
-    let mut session =
-        AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
-            .await
-            .unwrap();
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
     let (sender, mut inbox) = Inbox::channel();
     let mut events = Events::new();
     let outcome = steered_turn(&mut session, &mut events, &mut inbox, async || {
@@ -1794,10 +1788,9 @@ async fn commands_outside_a_turn_stay_in_the_inbox() {
     let h = Harness::new();
     let ws = h.workspace("MT-STEER");
     let script = format!("{STEER_HANDSHAKE}4 {COMPLETED}\n");
-    let mut session =
-        AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
-            .await
-            .unwrap();
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
     let (sender, mut inbox) = Inbox::channel();
     sender.send(command("before", false)).unwrap();
     inbox.requeue(command("requeued", true));
