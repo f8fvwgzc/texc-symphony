@@ -71,6 +71,8 @@ pub(crate) enum ApiError {
     HostNotAllowed,
     /// 403 `origin_not_allowed`: a browser write from another origin.
     OriginNotAllowed,
+    /// 403 `forbidden`: the authenticated caller is not authorized for the action.
+    Forbidden,
     /// 404 `task_not_found`.
     TaskNotFound,
     /// 409 `task_conflict`: the task is not in a state that allows the action.
@@ -102,7 +104,9 @@ impl ApiError {
             }
             ApiError::InvalidParameter(_) => StatusCode::BAD_REQUEST,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
-            ApiError::HostNotAllowed | ApiError::OriginNotAllowed => StatusCode::FORBIDDEN,
+            ApiError::HostNotAllowed | ApiError::OriginNotAllowed | ApiError::Forbidden => {
+                StatusCode::FORBIDDEN
+            }
             ApiError::RequestFailed(status, _) => *status,
         }
     }
@@ -136,6 +140,7 @@ impl ApiError {
             ApiError::OriginNotAllowed => {
                 ErrorEnvelope::new("origin_not_allowed", "Cross-origin request refused")
             }
+            ApiError::Forbidden => ErrorEnvelope::new("forbidden", "Not authorized"),
             ApiError::TaskNotFound => ErrorEnvelope::new("task_not_found", "Task not found"),
             ApiError::Conflict(message) => ErrorEnvelope::new("task_conflict", message.clone()),
         }

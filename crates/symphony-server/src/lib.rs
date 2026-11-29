@@ -71,7 +71,10 @@ pub use config::{
 };
 pub use control::{ControlPlane, StateError, Unavailable};
 pub use error::ServerError;
-pub use security::{Auth, Authenticator, MAX_TICKETS, StaticToken, TICKET_COOKIE, TICKET_TTL};
+pub use security::{
+    Action, AllowAll, Auth, Authenticator, Authorizer, Identity, MAX_TICKETS, StaticToken,
+    TICKET_COOKIE, TICKET_TTL, TaskRef,
+};
 pub use server::{BoundServer, resolve_host, serve};
 pub use view::{
     BlockedEntry, CodexTotals, IssueView, PauseState, RefreshAccepted, RetryEntry, RunningEntry,

@@ -233,6 +233,9 @@ pub struct NewTask {
     pub limits: TaskLimits,
     /// Free-form JSON object kept with the task for the submitter.
     pub metadata: Option<serde_json::Value>,
+    /// Principal that created the task (the API `Identity` when authentication is on); `None` in
+    /// single-user mode.
+    pub owner: Option<String>,
     /// Existing tasks that must succeed before this one is dispatched.
     #[serde(default)]
     pub depends_on: Vec<i64>,
@@ -262,6 +265,9 @@ pub struct TaskRecord {
     pub limits: TaskLimits,
     /// Submitter metadata.
     pub metadata: Option<serde_json::Value>,
+    /// Principal that created the task (the API `Identity`); `None` when it was created in
+    /// single-user mode (API authentication off).
+    pub owner: Option<String>,
     /// Tasks that must succeed before this one runs (ascending ids).
     #[serde(default)]
     pub depends_on: Vec<i64>,
@@ -348,11 +354,12 @@ const COLUMNS: &str = concat!(
     "result, error, attempts, created_at, updated_at, started_at, finished_at, ",
     "COALESCE(r.max_attempts, 3), COALESCE(r.backoff_ms, 10000), ",
     "COALESCE(r.max_backoff_ms, 300000), COALESCE(r.retry_on, 'interrupted'), ",
-    "COALESCE(r.failures, 0), r.not_before"
+    "COALESCE(r.failures, 0), r.not_before, o.owner"
 );
 
-/// `tasks` with their retry policy (`r`).
-const TASKS: &str = "tasks LEFT JOIN task_retry r ON r.task_id = tasks.id";
+/// `tasks` with their retry policy (`r`) and owner (`o`).
+const TASKS: &str = "tasks LEFT JOIN task_retry r ON r.task_id = tasks.id \
+     LEFT JOIN task_owner o ON o.task_id = tasks.id";
 
 /// The `task:<id>` dispatch lease of the `tasks` row in scope is live and held by `?owner`.
 macro_rules! held_by {
@@ -421,6 +428,7 @@ fn task_from_row(row: &Row) -> Result<TaskRecord> {
             timeout_ms: opt_u64(row.opt_int(7)?),
         },
         metadata,
+        owner: row.opt_text(23)?,
         depends_on: Vec::new(),
         status,
         result: row.opt_text(10)?,
@@ -537,6 +545,12 @@ pub(crate) fn create_task(
                 task.retry.on_text(),
             ],
         )?;
+        if let Some(owner) = task.owner.as_deref() {
+            db.execute(
+                "INSERT INTO task_owner (task_id, owner) VALUES (?1, ?2)",
+                &vals![id, owner],
+            )?;
+        }
         Ok(id)
     })?;
     get_task(db, id)?.ok_or_else(|| StoreError::Internal("inserted task vanished".into()))

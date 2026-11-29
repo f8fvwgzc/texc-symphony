@@ -477,6 +477,38 @@ request sends. Behind a reverse proxy, forward the `Host` header, serve HTTPS, a
 name in `server.allowed_hosts`; do not add HTTP basic auth in front (it uses the same
 `Authorization` header).
 
+#### Authorization
+
+Authentication (the bearer token above) decides *who* a caller is; an optional **authorizer**
+then decides *what* that caller may do, per request. It is a code seam, not configuration: the
+default (`AllowAll`) permits everything, so the API behaves exactly as before until a deployment
+installs its own. The authorizer is consulted only when authentication is on; the local
+single-user mode stays fully open and never calls it.
+
+A request that passes authentication carries an `Identity`, from which an `Action` (and, for
+`/api/v1/tasks/{id}/...` routes, the target task) is derived and handed to the authorizer; a
+denial returns `403 forbidden`. The task API also records the creating principal as the task's
+`owner` (`null` in single-user mode).
+
+```rust
+pub struct Identity { pub principal: String, pub claims: serde_json::Value }
+
+pub enum Action {           // #[non_exhaustive]
+    ReadState, ReadTasks, CreateTask, CancelTask, UnblockTask, Pause, Refresh,
+}
+pub struct TaskRef { pub id: i64, pub owner: Option<String> }
+
+#[async_trait]
+pub trait Authorizer: Send + Sync {
+    async fn authorize(&self, identity: &Identity, action: Action, task: Option<&TaskRef>) -> bool;
+}
+```
+
+A deployment supplies its own — for example an engine that evaluates [Cedar](https://www.cedarpolicy.com/)
+policies — by implementing `Authorizer` and passing it to `Auth::with_authorizer(Arc::new(engine))`
+where the server's `Auth` is built. A custom `Authenticator` can also override `authenticate` to
+populate the `Identity`'s principal and claims (an OIDC/JWT verifier, say) for the policy to use.
+
 ### `budget`
 
 Spend controls. Every limit is optional; tokens count input, prompt-cache reads and output across

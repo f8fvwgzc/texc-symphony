@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use symphony_core::{WorkflowStore, error_chain};
 use symphony_runtime::{Runtime, RuntimeError, RuntimeOptions};
-use symphony_server::{Auth, BoundServer, ServerConfig};
+use symphony_server::{AllowAll, Auth, BoundServer, ServerConfig};
 use symphony_store::{
     DEFAULT_KEEP_MIN_RUNS, DEFAULT_PRUNE_INTERVAL, ENV_DB_PATH, Store, StoreConfig, StoreLocation,
 };
@@ -46,9 +46,14 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The HTTP API's authentication: the bearer token `server.api_token` (`SYMPHONY_API_TOKEN`), or
 /// none, which leaves the API open; the server allows that only on loopback (the local
 /// single-user mode).
+///
+/// When authentication is on, the request is also authorized. The default authorizer
+/// ([`AllowAll`]) permits everything (unchanged behaviour); a deployment swaps in its own (for
+/// example a Cedar policy engine implementing [`symphony_server::Authorizer`]) here, in place of
+/// [`AllowAll`].
 fn server_auth(server: &symphony_core::config::ServerSettings) -> Auth {
     match server.api_token.as_deref() {
-        Some(token) => Auth::token(token),
+        Some(token) => Auth::token(token).with_authorizer(Arc::new(AllowAll)),
         None => Auth::disabled(),
     }
 }
