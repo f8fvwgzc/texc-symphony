@@ -11,11 +11,11 @@ use symphony_core::{ProcessEnv, WorkflowStore};
 use symphony_runtime::redact::Redactor;
 use symphony_runtime::{
     BlockedSnapshot, CodexMessage, RefreshError, RetrySnapshot, RunningSnapshot, RuntimeHandle,
-    Snapshot, SnapshotError, humanize_codex_message,
+    SendMessageOutcome, Snapshot, SnapshotError, humanize_codex_message,
 };
 use symphony_server::{
     BlockedEntry, CodexTotals, ControlPlane, PauseState, RefreshAccepted, RetryEntry, RunningEntry,
-    SpendView, StateError, StateView, TokenCounts, Unavailable, presenter,
+    SendOutcome, SpendView, StateError, StateView, TokenCounts, Unavailable, presenter,
 };
 use tokio::sync::watch;
 
@@ -185,6 +185,26 @@ impl ControlPlane for RuntimeControlPlane {
 
     async fn unblock_task(&self, id: i64) -> Result<(), Unavailable> {
         self.handle.unblock_task(id).await.map_err(|_| Unavailable)
+    }
+
+    async fn send_task_message(
+        &self,
+        id: i64,
+        text: String,
+        interrupt: bool,
+    ) -> Result<SendOutcome, Unavailable> {
+        match self.handle.send_task_message(id, text, interrupt).await {
+            Ok(SendMessageOutcome::Delivered { live }) => Ok(SendOutcome {
+                delivered: true,
+                live,
+            }),
+            // Not running, or a run winding down that no longer reads its inbox: nothing landed.
+            Ok(SendMessageOutcome::NotRunning | SendMessageOutcome::Gone) => Ok(SendOutcome {
+                delivered: false,
+                live: false,
+            }),
+            Err(_) => Err(Unavailable),
+        }
     }
 
     fn backend_names(&self) -> Option<Vec<String>> {

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use symphony_codex::{CodexEvent, CodexEventData, CodexEventKind, TokenAccumulator, TokenCounts};
+use symphony_codex::{
+    CodexEvent, CodexEventData, CodexEventKind, InboxSender, TokenAccumulator, TokenCounts,
+};
 use symphony_core::config::AgentSettings;
 use symphony_core::issue::{normalize_state, present_string};
 use symphony_core::{Issue, Settings};
@@ -95,6 +97,12 @@ pub(crate) struct RunningEntry {
     pub cost_micro_usd: u64,
     /// Set for task runs.
     pub task: Option<TaskRun>,
+    /// Operator messages into this run's active turn (task runs only); the worker holds the
+    /// matching [`symphony_codex::Inbox`]. Dropped when the entry is removed.
+    pub task_inbox: Option<InboxSender>,
+    /// Whether this run's backend delivers an operator message to the active turn (`true`), as
+    /// reported by the worker; `false` until then and for backends that cannot steer.
+    pub can_steer: bool,
 }
 
 /// One blocked issue (`BlockedEntry`).

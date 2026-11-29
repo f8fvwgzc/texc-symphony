@@ -69,7 +69,7 @@ pub use config::{
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_SNAPSHOT_TIMEOUT, DEFAULT_SSE_DEBOUNCE, DEFAULT_SSE_HEARTBEAT,
     SSE_RETRY, ServerConfig,
 };
-pub use control::{ControlPlane, StateError, Unavailable};
+pub use control::{ControlPlane, SendOutcome, StateError, Unavailable};
 pub use error::ServerError;
 pub use security::{
     Action, AllowAll, Auth, Authenticator, Authorizer, Identity, MAX_TICKETS, StaticToken,

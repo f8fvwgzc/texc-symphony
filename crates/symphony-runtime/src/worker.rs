@@ -13,10 +13,11 @@
 // Modified 2026-10-26: task isolation errors.
 
 use std::future::Future;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use symphony_codex::{Blocker, CodexError, EventSink};
+use symphony_codex::{Blocker, CodexError, EventSink, Inbox};
 use symphony_core::{Issue, PromptError};
 use symphony_trackers::TrackerError;
 use tokio::sync::mpsc;
@@ -36,6 +37,9 @@ pub(crate) enum WorkerMessage {
     },
     /// The final agent message of a task run (its result).
     TaskResult { run_id: u64, result: String },
+    /// Whether this task run's backend delivers operator messages live during a turn
+    /// ([`symphony_agents::AgentSession::can_steer`]); reported once the session is started.
+    Steerable { run_id: u64, can_steer: bool },
 }
 
 /// Reports runtime facts about one run to the orchestrator. Sends never block or fail.
@@ -67,6 +71,17 @@ impl WorkerReporter {
             let _ = tx.send(WorkerMessage::TaskResult {
                 run_id: self.run_id,
                 result: result.to_owned(),
+            });
+        }
+    }
+
+    /// Reports whether this task run can be steered live (sent once, after the session starts),
+    /// so the orchestrator can tell an operator whether a message reached the active turn.
+    pub fn steerable(&self, can_steer: bool) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(WorkerMessage::Steerable {
+                run_id: self.run_id,
+                can_steer,
             });
         }
     }
@@ -122,6 +137,9 @@ pub struct WorkerContext {
     pub backend: Option<String>,
     /// Set when this run executes a task instead of a tracker issue.
     pub task: Option<TaskSpec>,
+    /// The operator's way into this run's turns (task runs only): the orchestrator holds the
+    /// matching [`symphony_codex::InboxSender`]. The worker takes it once with [`Self::take_inbox`].
+    pub inbox: Mutex<Option<Inbox>>,
 }
 
 impl WorkerContext {
@@ -139,7 +157,17 @@ impl WorkerContext {
             cancel_grace: Duration::from_secs(5),
             backend: None,
             task: None,
+            inbox: Mutex::new(None),
         }
+    }
+
+    /// Takes the operator inbox for this run. `None` after the first call, or for a run dispatched
+    /// without one (tracker issues and standalone runs).
+    pub fn take_inbox(&self) -> Option<Inbox> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 

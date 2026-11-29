@@ -332,6 +332,14 @@ impl Orchestrator<'_> {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let cancel = self.shutdown.child_token();
         let cancel_for_watch = cancel.clone();
+        // Only a task run gets an operator inbox: the worker reads it, the running entry keeps the
+        // sender (keyed by this run's `task:<id>` issue id) so `SendMessage` can reach the turn.
+        let (task_inbox, worker_inbox) = if plan.task.is_some() {
+            let (sender, inbox) = Inbox::channel();
+            (Some(sender), Some(inbox))
+        } else {
+            (None, None)
+        };
         let ctx = WorkerContext {
             issue: issue.clone(),
             attempt,
@@ -343,6 +351,7 @@ impl Orchestrator<'_> {
             cancel_grace: self.ctx.worker_cancel_grace,
             backend: plan.backend.clone(),
             task: plan.task.as_ref().map(|(spec, _)| spec.clone()),
+            inbox: std::sync::Mutex::new(worker_inbox),
         };
         let future = self.ctx.factory.start(ctx);
         let span = tracing::info_span!(
@@ -419,6 +428,8 @@ impl Orchestrator<'_> {
                 pricing,
                 cost_micro_usd: 0,
                 task: plan.task.map(|(_, run)| run),
+                task_inbox,
+                can_steer: false,
             },
         );
         self.state.claimed.insert(issue_id.clone());

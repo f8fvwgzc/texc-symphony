@@ -9,8 +9,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::{Harness, SseReader, envelope, static_snapshot};
 use serde_json::{Value, json};
-use symphony_server::ServerConfig;
 use symphony_server::testing::StaticControlPlane;
+use symphony_server::{SendOutcome, ServerConfig};
 use symphony_store::{NewRun, RunStatus, Store, TaskStatus};
 
 static OPENAPI: LazyLock<Value> = LazyLock::new(|| {
@@ -199,6 +199,70 @@ async fn cancel_and_unblock_follow_the_task_state() {
     );
     assert_eq!(harness.control.unblocked_tasks(), vec![id]);
     let (status, _) = post(&harness, "/api/v1/tasks/x/cancel", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn messages_reach_a_running_task_and_409_when_it_is_not() {
+    let harness = harness();
+    let (_, task) = post(&harness, "/api/v1/tasks", json!({"prompt": "x"})).await;
+    let id = task["id"].as_i64().unwrap();
+
+    // Not running (the control plane's default): the message is not delivered.
+    let (status, conflict) = post(
+        &harness,
+        &format!("/api/v1/tasks/{id}/message"),
+        json!({"text": "focus on tests"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(
+        conflict,
+        envelope("task_not_running", "Task is not running")
+    );
+    assert_schema("ErrorEnvelope", &conflict);
+
+    // Running: delivered, and the text and interrupt flag reach the control plane.
+    harness.control.set_send_outcome(Ok(SendOutcome {
+        delivered: true,
+        live: true,
+    }));
+    let (status, result) = post(
+        &harness,
+        &format!("/api/v1/tasks/{id}/message"),
+        json!({"text": "focus on tests", "interrupt": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result, json!({"delivered": true, "live": true}));
+    assert_schema("TaskMessageResult", &result);
+    assert!(
+        harness
+            .control
+            .sent_messages()
+            .contains(&(id, "focus on tests".to_owned(), true))
+    );
+
+    // Unknown task: 404 (not 409).
+    let (status, missing) =
+        post(&harness, "/api/v1/tasks/999/message", json!({"text": "hi"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing, envelope("task_not_found", "Task not found"));
+
+    // Empty text and an unknown field are refused.
+    let (status, _) = post(
+        &harness,
+        &format!("/api/v1/tasks/{id}/message"),
+        json!({"text": "   "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post(
+        &harness,
+        &format!("/api/v1/tasks/{id}/message"),
+        json!({"text": "hi", "surprise": 1}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 

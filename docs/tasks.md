@@ -70,6 +70,12 @@ waiting / queued / blocked / running ──▶ cancelled   (POST /cancel)
 - `blocked`: the agent needs operator input or approval, or the per-issue budget is used up.
   `unblock` re-queues it; a `message` is appended to the prompt as `Operator reply:`.
   `unblock` also re-queues a `failed` task.
+- `running`: an operator can send a message into the active turn with
+  `POST /api/v1/tasks/{id}/message` (`{"text":"...","interrupt":false}`). On a Codex backend the
+  message is delivered live (`live: true`): `interrupt: false` steers the active turn,
+  `interrupt: true` interrupts it and runs the text as the next turn. Other backends apply the
+  message as the task's next turn (`live: false`), never dropping it. A task with no active run
+  answers `409 task_not_running`.
 - The kill switch, an exhausted daily budget and a graceful shutdown stop running tasks and put
   them back to `queued` without using up an attempt. A replica that stops without a shutdown
   (a crash, a lost database connection) leaves its tasks to the others: once its dispatch
@@ -111,6 +117,7 @@ bubblewrap for the jail) fails rather than running unisolated. Tracker issues ar
 | `POST /api/v1/tasks/plan` | Plan a set of tasks without creating or running anything (below). |
 | `POST /api/v1/tasks/{id}/cancel` | Stop or cancel it (final tasks are returned unchanged). |
 | `POST /api/v1/tasks/{id}/unblock` | Re-queue a blocked or failed task; body `{"message": "..."}` optional. `409 task_conflict` otherwise. |
+| `POST /api/v1/tasks/{id}/message` | Send a message into a running task; body `{"text":"...","interrupt":false}`. `200 {delivered, live}`, `409 task_not_running` when it is not running. |
 | `GET /api/v1/tasks/{id}/events` | SSE: `task` events when the record changes, `run_event` events with its runs' (redacted) events; ends when the task is final. |
 
 ```sh

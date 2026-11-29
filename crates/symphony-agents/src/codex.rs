@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use symphony_codex::{AppServerSession, CodexError, EventSink, StartOptions, TurnOutcome};
+use symphony_codex::{AppServerSession, CodexError, EventSink, Inbox, StartOptions, TurnOutcome};
 use symphony_core::config::BackendSettings;
 use symphony_core::config::llm::{CODEX_LLM_KEY_ENV, CODEX_LLM_PROVIDER};
 use symphony_core::{EnvSource, Issue, ProcessEnv, Settings};
@@ -125,6 +125,22 @@ impl AgentSession for CodexSession {
         events: &EventSink,
     ) -> Result<TurnOutcome, CodexError> {
         self.session.run_turn(prompt, issue, events).await
+    }
+
+    async fn run_turn_steerable(
+        &mut self,
+        prompt: &str,
+        issue: &Issue,
+        events: &EventSink,
+        inbox: &mut Inbox,
+    ) -> Result<TurnOutcome, CodexError> {
+        self.session
+            .run_turn_steerable(prompt, issue, events, inbox)
+            .await
+    }
+
+    fn can_steer(&self) -> bool {
+        true
     }
 
     fn pid(&self) -> Option<u32> {

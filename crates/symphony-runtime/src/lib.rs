@@ -60,7 +60,7 @@ pub(crate) mod test_support;
 
 pub use handle::{
     DEFAULT_REFRESH_TIMEOUT, DEFAULT_SNAPSHOT_TIMEOUT, RefreshError, RuntimeCommand, RuntimeHandle,
-    SnapshotError,
+    SendMessageOutcome, SnapshotError,
 };
 pub use humanize::humanize_codex_message;
 pub use runner::{

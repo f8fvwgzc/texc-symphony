@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use symphony_codex::dynamic_tool::{encode_tool_payload, tool_response, unsupported_tool_payload};
 use symphony_codex::launch::shell_escape;
 use symphony_codex::{
-    AppServerSession, CodexError, CodexEvent, CodexEventKind, DynamicToolHandler, EventSink,
-    InvalidWorkspaceCwd, RemoteLauncher, StartOptions, TokenAccumulator, TokenCounts, run,
+    AppServerSession, CodexError, CodexEvent, CodexEventKind, Command, DynamicToolHandler,
+    EventSink, Inbox, InvalidWorkspaceCwd, RemoteLauncher, StartOptions, TokenAccumulator,
+    TokenCounts, run,
 };
 use symphony_core::config;
 use symphony_core::{Issue, MapEnv, Settings};
@@ -1566,4 +1567,277 @@ async fn dropping_a_session_kills_the_process_group() {
         wait_until_dead(&pid).await,
         "app-server {pid} survived drop"
     );
+}
+
+// Steering: the operator talks to a running turn through an `Inbox`. The fake server's script lines
+// are keyed by the client line that triggers them: 1 initialize, 2 initialized, 3 thread/start,
+// 4 turn/start, 5 the first command's request (its id is 4, the first after `turn/start`'s 3).
+
+const STEER_HANDSHAKE: &str = "1 {\"id\":1,\"result\":{}}\n\
+     3 {\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-s\"}}}\n\
+     4 {\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-s\"}}}\n";
+const COMPLETED: &str =
+    "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}";
+
+fn command(text: &str, interrupt: bool) -> Command {
+    Command {
+        text: text.to_owned(),
+        interrupt,
+    }
+}
+
+fn drained(inbox: &mut Inbox) -> Vec<(String, bool)> {
+    inbox
+        .drain()
+        .into_iter()
+        .map(|command| (command.text, command.interrupt))
+        .collect()
+}
+
+/// Runs one steerable turn; `send` runs once the turn has started (`session_started`). Also
+/// returns how long the turn itself took (not `send`).
+async fn timed_steered_turn(
+    session: &mut AppServerSession,
+    events: &mut Events,
+    inbox: &mut Inbox,
+    send: impl AsyncFnOnce(),
+) -> (Result<symphony_codex::TurnOutcome, CodexError>, Duration) {
+    let issue = issue("MT-STEER");
+    let run = async {
+        let started = Instant::now();
+        let result = session
+            .run_turn_steerable("p", &issue, &events.sink, inbox)
+            .await;
+        (result, started.elapsed())
+    };
+    let drive = async {
+        let started = events.rx.recv().await.expect("an event");
+        assert_eq!(started.kind(), CodexEventKind::SessionStarted);
+        send().await;
+    };
+    tokio::join!(run, drive).0
+}
+
+async fn steered_turn(
+    session: &mut AppServerSession,
+    events: &mut Events,
+    inbox: &mut Inbox,
+    send: impl AsyncFnOnce(),
+) -> Result<symphony_codex::TurnOutcome, CodexError> {
+    timed_steered_turn(session, events, inbox, send).await.0
+}
+
+#[tokio::test]
+async fn a_steer_during_the_turn_reaches_the_server_and_the_turn_completes() {
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    // Notifications interleave with the steer's response, which arrives after one.
+    let script = format!(
+        "{STEER_HANDSHAKE}5 {{\"method\":\"item/agentMessage/delta\",\"params\":{{}}}}\n\
+         5 {{\"id\":4,\"result\":{{\"turnId\":\"turn-s\"}}}}\n5 {COMPLETED}\n"
+    );
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    let mut events = Events::new();
+    let outcome = steered_turn(&mut session, &mut events, &mut inbox, async || {
+        sender.send(command("also add tests", false)).unwrap();
+    })
+    .await
+    .unwrap();
+    session.stop().await;
+
+    assert_eq!(outcome.turn_id, "turn-s");
+    let sent = h.traced_messages();
+    assert_eq!(sent[4]["method"], json!("turn/steer"));
+    assert_eq!(sent[4]["id"], json!(4));
+    assert_eq!(
+        sent[4]["params"],
+        json!({
+            "threadId": "thread-s",
+            "expectedTurnId": "turn-s",
+            "input": [{"type": "text", "text": "also add tests"}],
+        })
+    );
+    assert!(drained(&mut inbox).is_empty());
+    let events = events.drain();
+    assert_eq!(
+        kinds(&events),
+        vec![
+            CodexEventKind::Notification,
+            CodexEventKind::Notification,
+            CodexEventKind::TurnCompleted
+        ]
+    );
+    // The accepted steer is in the run history, text included, and is not a stray response.
+    assert_eq!(events[1].method(), Some("turn/steer"));
+    assert!(events[1].raw().unwrap().contains("also add tests"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_steer_is_requeued_not_lost_and_not_logged() {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    let script = format!(
+        "{STEER_HANDSHAKE}5 {{\"id\":4,\"error\":{{\"code\":-32600,\"message\":\"no active turn\"}}}}\n\
+         5 {COMPLETED}\n"
+    );
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    let mut events = Events::new();
+    steered_turn(&mut session, &mut events, &mut inbox, async || {
+        sender.send(command("hunter2 do it", false)).unwrap();
+    })
+    .await
+    .unwrap();
+    session.stop().await;
+
+    assert_eq!(h.traced_messages()[4]["method"], json!("turn/steer"));
+    assert_eq!(
+        drained(&mut inbox),
+        vec![("hunter2 do it".to_owned(), false)]
+    );
+    // No steer event: the message was not delivered.
+    assert_eq!(kinds(&events.drain()), vec![CodexEventKind::TurnCompleted]);
+    let logs = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    // (Log capture can miss lines when parallel tests race on tracing's callsite cache, so only
+    // the absence of the text is asserted.)
+    assert!(!logs.contains("hunter2"), "{logs}");
+}
+
+#[tokio::test]
+async fn a_steer_answered_after_the_turn_ended_is_still_requeued() {
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    // The server completes the turn first and refuses the steer afterwards.
+    let script = format!(
+        "{STEER_HANDSHAKE}5 {COMPLETED}\n\
+         5 {{\"id\":4,\"error\":{{\"code\":-32600,\"message\":\"no active turn\"}}}}\n"
+    );
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    let mut events = Events::new();
+    steered_turn(&mut session, &mut events, &mut inbox, async || {
+        sender.send(command("too late", false)).unwrap();
+    })
+    .await
+    .unwrap();
+    session.stop().await;
+    assert_eq!(drained(&mut inbox), vec![("too late".to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn an_interrupting_message_interrupts_the_turn_and_is_left_for_the_next_one() {
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    let script = format!(
+        "{STEER_HANDSHAKE}5 {{\"id\":4,\"result\":{{}}}}\n\
+         5 {{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"turn-s\",\"status\":\"interrupted\"}}}}}}\n"
+    );
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    let mut events = Events::new();
+    let outcome = steered_turn(&mut session, &mut events, &mut inbox, async || {
+        sender.send(command("do this instead", true)).unwrap();
+        // Arrives while the interrupt is in flight: it waits for the next turn, in order.
+        sender.send(command("and this", false)).unwrap();
+    })
+    .await
+    .expect("an interruption the operator asked for is not an error");
+    session.stop().await;
+
+    assert_eq!(outcome.turn_id, "turn-s");
+    let sent = h.traced_messages();
+    assert_eq!(sent.len(), 5, "no steer after the interrupt: {sent:?}");
+    assert_eq!(sent[4]["method"], json!("turn/interrupt"));
+    assert_eq!(
+        sent[4]["params"],
+        json!({"threadId": "thread-s", "turnId": "turn-s"})
+    );
+    assert_eq!(
+        drained(&mut inbox),
+        vec![
+            ("do this instead".to_owned(), true),
+            ("and this".to_owned(), false)
+        ]
+    );
+    assert_eq!(
+        kinds(&events.drain()),
+        vec![CodexEventKind::TurnCancelled],
+        "no turn_ended_with_error"
+    );
+}
+
+#[tokio::test]
+async fn commands_outside_a_turn_stay_in_the_inbox() {
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    let script = format!("{STEER_HANDSHAKE}4 {COMPLETED}\n");
+    let mut session = AppServerSession::start(h.options_for(&ws, h.scripted(&script), json!({})))
+        .await
+        .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    sender.send(command("before", false)).unwrap();
+    inbox.requeue(command("requeued", true));
+    session
+        .run_turn_steerable("p", &issue("MT-STEER"), &EventSink::none(), &mut inbox)
+        .await
+        .unwrap();
+    sender.send(command("after", false)).unwrap();
+    session.stop().await;
+
+    assert_eq!(h.traced_messages().len(), 4, "nothing was steered");
+    assert_eq!(
+        drained(&mut inbox),
+        vec![
+            ("requeued".to_owned(), true),
+            ("before".to_owned(), false),
+            ("after".to_owned(), false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn commands_do_not_restart_the_silence_timeout() {
+    let h = Harness::new();
+    let ws = h.workspace("MT-STEER");
+    // The server never answers or completes the turn.
+    let mut session = AppServerSession::start(h.options_for(
+        &ws,
+        h.scripted(STEER_HANDSHAKE),
+        json!({"turn_timeout_ms": 400}),
+    ))
+    .await
+    .unwrap();
+    let (sender, mut inbox) = Inbox::channel();
+    let mut events = Events::new();
+    // The run must end 400ms after the server went quiet although commands keep coming for 1.2s.
+    let (result, elapsed) = timed_steered_turn(&mut session, &mut events, &mut inbox, async || {
+        for n in 0..12 {
+            sender.send(command(&format!("nudge {n}"), false)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    session.stop().await;
+    assert_eq!(result.unwrap_err(), CodexError::TurnTimeout);
+    assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+    // The nudges that were sent are all back in the inbox (some never reached the server).
+    let back = drained(&mut inbox);
+    assert!(back.len() >= 3 && back[0].0 == "nudge 0", "{back:?}");
 }

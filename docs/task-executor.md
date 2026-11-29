@@ -39,6 +39,7 @@ The task endpoints under `/api/v1` ([`docs/tasks.md`](tasks.md), [`docs/api/open
 | List / read tasks | `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}` | ✅ |
 | Cancel a running, queued or blocked task | `POST /api/v1/tasks/{id}/cancel` | ✅ |
 | Unblock / re-queue, with an operator reply appended | `POST /api/v1/tasks/{id}/unblock` | ✅ |
+| Send a message into a running task (live steer on Codex, next-turn otherwise) | `POST /api/v1/tasks/{id}/message` | ✅ |
 | Watch a task and its run events over SSE | `GET /api/v1/tasks/{id}/events` | ✅ |
 | Global kill switch (pause/resume all dispatch) | `POST /api/v1/pause` | ✅ |
 | Live state snapshot / push | `GET /api/v1/state`, `GET /api/v1/events` | ✅ |
@@ -65,32 +66,27 @@ The orchestrator already does, per task:
 
 The control surface the server calls is the `ControlPlane` trait
 ([`crates/symphony-server/src/control.rs`](../crates/symphony-server/src/control.rs)):
-`state`, `refresh`, `cancel_task`, `unblock_task`, `set_paused`.
+`state`, `refresh`, `cancel_task`, `unblock_task`, `send_task_message`, `set_paused`.
+
+### Live message injection into a running session (exists)
+
+`POST /api/v1/tasks/{id}/message {"text": "...", "interrupt": false}` reaches a running task.
+On a Codex backend (`can_steer`) the message is delivered to the active turn **live** (`live:
+true`): `interrupt: false` steers the turn, `interrupt: true` interrupts it and runs the text as
+the next turn (`turn/steer` / `turn/interrupt`, verified against codex-cli 0.160.0). The
+`claude_code` and `api` backends cannot steer mid-turn (`can_steer` is false), so the message is
+delivered as the task's **next turn's prompt** (`live: false`) — never dropped. A task with no
+active run answers `409 task_not_running`.
+
+The path: an `Inbox` ([`symphony-codex`](../crates/symphony-codex/src/inbox.rs)) per task run; the
+orchestrator keeps the `InboxSender` on the running entry (keyed by `task:<id>`) and hands the
+receiver to the worker's `WorkerContext`. The runner's task branch runs
+`AgentSession::run_turn_steerable` and drains the inbox between turns.
+`ControlPlane::send_task_message` → `RuntimeCommand::SendMessage` → the running worker's inbox.
 
 ## Remaining features (to build)
 
-### 1. Live message injection into a running Codex session
-
-**Goal:** `POST /api/v1/tasks/{id}/message {"text": "...", "interrupt": false}` reaches the agent
-*while its turn runs* — add context to the live turn (steer), or stop the turn and start a new one
-with the message (interrupt).
-
-**State:** the Codex protocol supports it (`turn/steer`, `turn/interrupt`, verified against
-codex-cli 0.160.0). The session plumbing is written on branch `feat/codex-steer` (an `Inbox`,
-`AppServerSession::run_turn_steerable`, `AgentSession::can_steer`). **Not merged:** one turn-timeout
-test regressed (the `select!` races the per-turn timeout) and the end-to-end wiring is not done.
-
-**Remaining work:**
-- Fix the turn-timeout regression on `feat/codex-steer`, then merge it.
-- Orchestrator: give each running worker an `InboxSender`, keyed by task id, in its `WorkerContext`;
-  the runner passes the inbox to `run_turn_steerable` and drains it between turns.
-- `ControlPlane::send_message(id, text, interrupt)` → the orchestrator finds the running worker and
-  sends on its inbox (requeue if the task is not running yet).
-- REST endpoint and OpenAPI entry; SSE already shows the delivered-message event.
-- `claude_code` and `api` backends cannot steer mid-turn: `can_steer` is false, the message is
-  delivered as the next turn's prompt. Document that difference.
-
-### 2. gRPC surface for every task action
+### 1. gRPC surface for every task action
 
 **Goal:** the same actions as REST over gRPC, so non-Rust services get a typed client.
 
@@ -106,7 +102,7 @@ service layer); nothing was built.
   bearer token.
 - A contract test over identical fixtures so REST and gRPC cannot drift.
 
-### 3. Per-task pause / resume
+### 2. Per-task pause / resume
 
 **Goal:** pause one running task (its agent stops after the current turn) and resume it, distinct
 from the global kill switch.
@@ -120,8 +116,8 @@ from the global kill switch.
 ## Suggested order
 
 1. Land the Tutela removal and this page (this branch).
-2. Fix and merge `feat/codex-steer`, then wire live message injection end to end (feature 1).
-3. Extract the shared service layer, then add gRPC (feature 2).
-4. Per-task pause/resume (feature 3).
+2. Live message injection end to end (done on `feat/codex-steer`).
+3. Extract the shared service layer, then add gRPC (feature 1).
+4. Per-task pause/resume (feature 2).
 
 Each is its own change with its own tests; none needs the others to be useful.

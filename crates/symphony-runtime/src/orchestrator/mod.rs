@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures::StreamExt;
-use symphony_codex::{CodexEvent, EventSink};
+use symphony_codex::{CodexEvent, Command as OperatorCommand, EventSink, Inbox};
 use symphony_core::config::BudgetSettings;
 use symphony_core::{ConfigError, Issue, ProcessEnv, Settings, TrackerConfigError, error_chain};
 use symphony_store::{
@@ -53,7 +53,7 @@ pub use state::{
     sort_issues_for_dispatch,
 };
 
-use crate::handle::RuntimeCommand;
+use crate::handle::{RuntimeCommand, SendMessageOutcome};
 use crate::recorder::RunRecorder;
 use crate::redact::Redactor;
 use crate::runner::hook_env_policy;
@@ -745,6 +745,15 @@ impl<'w> Orchestrator<'w> {
                 self.schedule_tick(Duration::ZERO);
                 self.notify();
                 let _ = reply.send(());
+            }
+            RuntimeCommand::SendMessage {
+                id,
+                text,
+                interrupt,
+                reply,
+            } => {
+                let outcome = self.send_task_message(id, text, interrupt);
+                let _ = reply.send(outcome);
             }
             RuntimeCommand::SetPaused {
                 paused,

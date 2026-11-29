@@ -77,6 +77,8 @@ pub(crate) enum ApiError {
     TaskNotFound,
     /// 409 `task_conflict`: the task is not in a state that allows the action.
     Conflict(String),
+    /// 409 `task_not_running`: a message was sent to a task that has no active run.
+    TaskNotRunning,
 }
 
 impl ApiError {
@@ -97,7 +99,7 @@ impl ApiError {
             | ApiError::IssueNotFound
             | ApiError::RunNotFound
             | ApiError::TaskNotFound => StatusCode::NOT_FOUND,
-            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Conflict(_) | ApiError::TaskNotRunning => StatusCode::CONFLICT,
             ApiError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ApiError::OrchestratorUnavailable | ApiError::StoreDisabled => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -143,6 +145,9 @@ impl ApiError {
             ApiError::Forbidden => ErrorEnvelope::new("forbidden", "Not authorized"),
             ApiError::TaskNotFound => ErrorEnvelope::new("task_not_found", "Task not found"),
             ApiError::Conflict(message) => ErrorEnvelope::new("task_conflict", message.clone()),
+            ApiError::TaskNotRunning => {
+                ErrorEnvelope::new("task_not_running", "Task is not running")
+            }
         }
     }
 }

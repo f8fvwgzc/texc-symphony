@@ -34,7 +34,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use symphony_agents::{AgentSession, backend_for};
 use symphony_codex::dynamic_tool::{tool_response, unsupported_tool_payload};
-use symphony_codex::{DynamicToolHandler, StartOptions};
+use symphony_codex::{DynamicToolHandler, Inbox, StartOptions};
 use symphony_core::config::{BackendSettings, HooksSettings};
 use symphony_core::issue::normalize_state;
 use symphony_core::prompt::{build_run_prompt, continuation_prompt, render_backend_prompt};
@@ -637,33 +637,60 @@ impl AgentRunner {
         isolation: Option<&TaskIsolation>,
     ) -> WorkerResult {
         if let Some(task) = &ctx.task {
-            let prompt = wrap_prompt(backend, task.prompt.clone(), &ctx.issue, ctx.attempt)?;
             // The task's own token never leaves the run in an event or its result.
             let events = match isolation {
                 Some(isolation) => isolation.redacted_events(&ctx.events),
                 None => ctx.events.clone(),
             };
-            let outcome = match session.run_turn(&prompt, &ctx.issue, &events).await {
-                Ok(outcome) => outcome,
-                // The run's error becomes the task's `error`: redacted like its events.
-                Err(mut err) => {
-                    if let Some(redactor) = isolation.and_then(TaskIsolation::redactor) {
-                        redactor.redact_error(&mut err);
+            // The operator's inbox: commands sent while a turn runs are steered where the backend
+            // allows it; whatever it could not deliver live is drained and run as the next turn, so
+            // a message is never dropped even when `can_steer()` is false.
+            let mut inbox = ctx.take_inbox().unwrap_or_else(|| Inbox::channel().1);
+            ctx.reporter.steerable(session.can_steer());
+            let redactor = isolation.and_then(TaskIsolation::redactor);
+            let mut prompt = wrap_prompt(backend, task.prompt.clone(), &ctx.issue, ctx.attempt)?;
+            loop {
+                let outcome = match session
+                    .run_turn_steerable(&prompt, &ctx.issue, &events, &mut inbox)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    // The run's error becomes the task's `error`: redacted like its events.
+                    Err(mut err) => {
+                        if let Some(redactor) = redactor.as_ref() {
+                            redactor.redact_error(&mut err);
+                        }
+                        return Err(err.into());
                     }
-                    return Err(err.into());
+                };
+                tracing::info!(
+                    "Completed task run for {} session_id={} workspace={workspace}",
+                    issue_log(&ctx.issue),
+                    outcome.session_id
+                );
+                let result = outcome.final_message.as_deref().unwrap_or_default();
+                match redactor.as_ref() {
+                    Some(redactor) => ctx.reporter.task_result(&redactor.redact_str(result)),
+                    None => ctx.reporter.task_result(result),
                 }
-            };
-            tracing::info!(
-                "Completed task run for {} session_id={} workspace={workspace}",
-                issue_log(&ctx.issue),
-                outcome.session_id
-            );
-            let result = outcome.final_message.as_deref().unwrap_or_default();
-            match isolation.and_then(TaskIsolation::redactor) {
-                Some(redactor) => ctx.reporter.task_result(&redactor.redact_str(result)),
-                None => ctx.reporter.task_result(result),
+                // Anything the operator left for the next turn (an interrupt's text, a steer the
+                // backend could not deliver). None: the task is done.
+                let follow_ups = inbox.drain();
+                if follow_ups.is_empty() {
+                    return Ok(());
+                }
+                let joined = follow_ups
+                    .into_iter()
+                    .map(|command| command.text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                tracing::info!(
+                    "Running an operator follow-up turn for {} prompt_bytes={}",
+                    issue_log(&ctx.issue),
+                    joined.len()
+                );
+                prompt = joined;
             }
-            return Ok(());
         }
         let max_turns = self
             .options

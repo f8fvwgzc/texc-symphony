@@ -283,6 +283,8 @@ fn fake_entry(identifier: &str, issue: Issue, worker_host: Option<&str>) -> Runn
         pricing: Default::default(),
         cost_micro_usd: 0,
         task: None,
+        task_inbox: None,
+        can_steer: false,
     }
 }
 
@@ -2835,6 +2837,121 @@ fn task_factory(seen: SeenTasks, result: fn() -> WorkerResult) -> Arc<dyn Worker
             result()
         }
     }))
+}
+
+/// Worker that takes its operator inbox, records every command it drains (text, interrupt), and
+/// runs until cancelled. Lets a test see what a `SendMessage` delivered to the worker.
+fn steer_factory(
+    started: Started,
+    received: Arc<Mutex<Vec<(String, bool)>>>,
+) -> Arc<dyn WorkerFactory> {
+    Arc::new(FnWorkerFactory(move |ctx: WorkerContext| {
+        started.lock().unwrap().push((
+            ctx.issue.id.clone().unwrap_or_default(),
+            ctx.attempt,
+            ctx.worker_host.clone(),
+        ));
+        let received = Arc::clone(&received);
+        async move {
+            let mut inbox = ctx
+                .take_inbox()
+                .expect("a task run is dispatched with an operator inbox");
+            loop {
+                for command in inbox.drain() {
+                    received
+                        .lock()
+                        .unwrap()
+                        .push((command.text, command.interrupt));
+                }
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => return Err(RunError::Cancelled),
+                    () = tokio::time::sleep(ms(1)) => {}
+                }
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_message_to_a_running_task_reaches_its_worker_inbox() {
+    let (store, id) = task_store().await;
+    let started: Started = Arc::default();
+    let received: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let mut h = Harness::with_store(
+        json!({"tracker": {"kind": "none"}}),
+        steer_factory(Arc::clone(&started), Arc::clone(&received)),
+        store.clone(),
+    );
+    let mut workers = WorkerSet::default();
+    let mut orch = h.orchestrator(&mut workers);
+    orch.maybe_dispatch().await;
+    let issue_id = format!("task:{id}");
+    assert!(orch.state.running.contains_key(&issue_id));
+    let run_id = orch.state.running.get(&issue_id).unwrap().run_id;
+
+    // Until the worker reports it, the run is not known to steer live.
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    orch.handle_command(RuntimeCommand::SendMessage {
+        id,
+        text: "focus on the tests".into(),
+        interrupt: true,
+        reply,
+    })
+    .await;
+    assert_eq!(
+        ack.await.unwrap(),
+        SendMessageOutcome::Delivered { live: false }
+    );
+
+    // After the worker reports it can steer, a message is reported as delivered live.
+    orch.handle_worker_message(WorkerMessage::Steerable {
+        run_id,
+        can_steer: true,
+    });
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    orch.handle_command(RuntimeCommand::SendMessage {
+        id,
+        text: "and the docs".into(),
+        interrupt: false,
+        reply,
+    })
+    .await;
+    assert_eq!(
+        ack.await.unwrap(),
+        SendMessageOutcome::Delivered { live: true }
+    );
+
+    // Both messages reach the worker's inbox, in order.
+    for _ in 0..200 {
+        if received.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    assert_eq!(
+        received.lock().unwrap().as_slice(),
+        &[
+            ("focus on the tests".to_owned(), true),
+            ("and the docs".to_owned(), false),
+        ]
+    );
+
+    // A message to a task that is not running is not delivered.
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    orch.handle_command(RuntimeCommand::SendMessage {
+        id: id + 999,
+        text: "nobody home".into(),
+        interrupt: false,
+        reply,
+    })
+    .await;
+    assert_eq!(ack.await.unwrap(), SendMessageOutcome::NotRunning);
+
+    // Stop the run so the worker future ends.
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    orch.handle_command(RuntimeCommand::CancelTask { id, reply })
+        .await;
+    let _ = ack.await;
 }
 
 #[tokio::test(start_paused = true)]

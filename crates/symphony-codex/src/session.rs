@@ -2,7 +2,7 @@
 
 // Modified 2026-10-25: the turn outcome carries the final agent message (Part B).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use symphony_core::config::CodexSettings;
 use symphony_core::path_safety;
 use symphony_core::{Issue, Settings, WorkflowStore};
 use tokio::process::Command;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::dynamic_tool::{
@@ -21,6 +22,7 @@ use crate::dynamic_tool::{
 };
 use crate::error::CodexError;
 use crate::event::{CodexEvent, CodexEventData, EventSink, StreamMessage};
+use crate::inbox::{Command as OperatorCommand, Inbox};
 use crate::launch::{
     RemoteLauncher, codex_command, find_executable, local_launch_command, remote_launch_command,
     valid_secret_names, validate_local_workspace, validate_remote_workspace,
@@ -201,6 +203,36 @@ enum Step {
     Done(Result<(), CodexError>),
 }
 
+/// A request the turn loop sent for the operator and has not seen the response to.
+enum Outstanding {
+    /// `turn/steer`; the command is kept to requeue it if the server refuses.
+    Steer(OperatorCommand),
+    /// `turn/interrupt`.
+    Interrupt,
+}
+
+/// What the operator's commands did during the active turn (reset by every turn).
+#[derive(Default)]
+struct Steering {
+    /// `"<thread_id>-<turn_id>"`, for logs.
+    session_id: String,
+    /// The active turn, named by `turn/steer` and `turn/interrupt`.
+    turn_id: String,
+    /// Requests sent and not answered yet, by request id.
+    outstanding: HashMap<i64, Outstanding>,
+    /// A `turn/interrupt` was sent: an `interrupted` turn status is then the expected end.
+    interrupt_requested: bool,
+    /// Commands for the next turn: the interrupting one, refused steers, and anything that
+    /// arrived after the interrupt. Handed back to the inbox when the turn ends.
+    undelivered: Vec<OperatorCommand>,
+}
+
+/// What woke the turn loop.
+enum Wake {
+    Incoming(Incoming),
+    Command(OperatorCommand),
+}
+
 /// A running Codex app-server with a started thread.
 pub struct AppServerSession {
     transport: Transport,
@@ -219,6 +251,11 @@ pub struct AppServerSession {
     pending: VecDeque<StreamMessage>,
     /// Text of the last `agentMessage` item completed in the current turn.
     last_agent_message: Option<String>,
+    /// Id of the next request the turn loop sends (`turn/steer`, `turn/interrupt`); the handshake
+    /// and `turn/start` use the fixed ids.
+    next_request_id: i64,
+    /// The operator's commands during the active turn.
+    steering: Steering,
 }
 
 fn issue_context(issue: &Issue) -> String {
@@ -331,6 +368,8 @@ impl AppServerSession {
             stop_grace,
             pending: VecDeque::new(),
             last_agent_message: None,
+            next_request_id: TURN_START_ID + 1,
+            steering: Steering::default(),
         };
         match session.handshake().instrument(span).await {
             Ok(thread_id) => {
@@ -444,24 +483,32 @@ impl AppServerSession {
                 ResponseMatch::Result(result) => return Ok(result),
                 ResponseMatch::Error(error) => return Err(CodexError::ResponseError(error)),
                 ResponseMatch::Other if message.get("method").is_some_and(Value::is_string) => {
-                    if self.pending.len() < MAX_PENDING_MESSAGES {
-                        tracing::debug!(
-                            "Deferring server message while waiting for response: {line}"
-                        );
-                        self.pending.push_back(StreamMessage {
-                            payload: message,
-                            raw: line,
-                        });
-                    } else {
-                        tracing::warn!(
-                            "Dropping server message while waiting for response (buffer full): {line}"
-                        );
-                    }
+                    self.defer_message(StreamMessage {
+                        payload: message,
+                        raw: line,
+                    });
                 }
                 ResponseMatch::Other => {
                     tracing::debug!("Ignoring message while waiting for response: {line}");
                 }
             }
+        }
+    }
+
+    /// Buffers a server message that arrived while a response was awaited; the next turn loop
+    /// replays it.
+    fn defer_message(&mut self, message: StreamMessage) {
+        if self.pending.len() < MAX_PENDING_MESSAGES {
+            tracing::debug!(
+                "Deferring server message while waiting for response: {}",
+                message.raw
+            );
+            self.pending.push_back(message);
+        } else {
+            tracing::warn!(
+                "Dropping server message while waiting for response (buffer full): {}",
+                message.raw
+            );
         }
     }
 
@@ -477,6 +524,40 @@ impl AppServerSession {
         issue: &Issue,
         events: &EventSink,
     ) -> Result<TurnOutcome, CodexError> {
+        // The sender stays alive for the whole call, so this inbox never yields.
+        let (_sender, mut inbox) = Inbox::channel();
+        self.run_turn_steerable(prompt, issue, events, &mut inbox)
+            .await
+    }
+
+    /// [`Self::run_turn`] that also lets the operator talk to the turn while it runs, through
+    /// `inbox`:
+    ///
+    /// * A [`crate::Command`] without `interrupt` is sent as `turn/steer` to the active turn and, once
+    ///   the server accepts it, reported as a `notification` event with method `turn/steer`
+    ///   (its params carry the text, so it passes through the sink's redaction).
+    /// * A command with `interrupt` sends `turn/interrupt`. The turn then ends with status
+    ///   `interrupted`, which here is a normal end: `Ok`, with a `turn_cancelled` event and no
+    ///   `turn_ended_with_error`. The command is put back in the inbox for the caller to run as
+    ///   the next turn, as is every command that arrives after it.
+    /// * A steer the server refuses (no active turn, turn id mismatch, any error) is put back in
+    ///   the inbox too, so the message is never lost. A steer still unanswered when the turn
+    ///   ends is waited for (up to `read_timeout_ms`) and put back if refused or unconfirmed.
+    ///
+    /// Commands sent before the call are not steered: they stay in the inbox for the caller to
+    /// run between turns. The caller drains the inbox after the turn. If the future is dropped
+    /// mid-turn, commands read but not yet handed back are lost with it.
+    ///
+    /// The silence timeout (`turn_timeout_ms`) only restarts on server output, not on commands.
+    pub async fn run_turn_steerable(
+        &mut self,
+        prompt: &str,
+        issue: &Issue,
+        events: &EventSink,
+        inbox: &mut Inbox,
+    ) -> Result<TurnOutcome, CodexError> {
+        inbox.defer_queued();
+        self.steering = Steering::default();
         let context = issue_context(issue);
         let span = tracing::info_span!(
             "codex_turn",
@@ -528,12 +609,18 @@ impl AppServerSession {
             thread_id: self.thread_id.clone(),
             turn_id: turn_id.clone(),
         }));
+        self.steering.session_id.clone_from(&session_id);
+        self.steering.turn_id.clone_from(&turn_id);
 
-        match self
-            .await_turn_completion(issue, events)
-            .instrument(span.clone())
-            .await
-        {
+        let completion = async {
+            let completion = self.await_turn_completion(issue, events, inbox).await;
+            self.settle_steering(completion.is_ok(), events, inbox)
+                .await;
+            completion
+        }
+        .instrument(span.clone())
+        .await;
+        match completion {
             Ok(()) => {
                 tracing::info!(parent: &span, "Codex session completed for {context} session_id={session_id}");
                 Ok(TurnOutcome {
@@ -560,6 +647,7 @@ impl AppServerSession {
         &mut self,
         issue: &Issue,
         events: &EventSink,
+        inbox: &mut Inbox,
     ) -> Result<(), CodexError> {
         self.transport.set_label(StreamLabel::Turn);
         let wait = Duration::from_millis(self.codex.turn_timeout_ms);
@@ -568,11 +656,29 @@ impl AppServerSession {
                 return result;
             }
         }
+        // The silence deadline is `last_activity + wait`, where the activity is the server
+        // speaking: a command wake leaves it untouched (a steered operator must not keep a stuck
+        // turn alive), and it only restarts once we finish reacting to a server line, so a slow
+        // tool call is not counted against the next line's window.
+        let mut deadline = Instant::now() + wait;
         loop {
-            let line = match self.transport.next(wait).await {
-                Incoming::Timeout => return Err(CodexError::TurnTimeout),
-                Incoming::Exit(status) => return Err(CodexError::PortExit(status)),
-                Incoming::Line(line) => line,
+            // Both branches are cancel-safe: a dropped `next` loses no line (`recv` and
+            // `Child::wait` are cancel-safe and its state is only updated before an await).
+            // Once every sender is gone `recv_new` yields `None`, which disables its branch.
+            let wake = tokio::select! {
+                incoming = self.transport.next(deadline.saturating_duration_since(Instant::now())) => {
+                    Wake::Incoming(incoming)
+                }
+                Some(command) = inbox.recv_new() => Wake::Command(command),
+            };
+            let line = match wake {
+                Wake::Command(command) => {
+                    self.send_command(command).await;
+                    continue;
+                }
+                Wake::Incoming(Incoming::Timeout) => return Err(CodexError::TurnTimeout),
+                Wake::Incoming(Incoming::Exit(status)) => return Err(CodexError::PortExit(status)),
+                Wake::Incoming(Incoming::Line(line)) => line,
             };
             let payload = match serde_json::from_str::<Value>(&line) {
                 Ok(payload) => payload,
@@ -581,6 +687,8 @@ impl AppServerSession {
                     if line.trim_start().starts_with('{') {
                         events.emit(self.stream_event(CodexEventData::Malformed { raw: line }));
                     }
+                    // Reacting to this line counted as activity; restart the silence window.
+                    deadline = Instant::now() + wait;
                     continue;
                 }
             };
@@ -588,6 +696,9 @@ impl AppServerSession {
             if let Step::Done(result) = self.handle_message(message, issue, events).await {
                 return result;
             }
+            // The server spoke and we have finished reacting (a tool call may have taken most of
+            // `wait`); the window for its *next* line starts now, not when this line arrived.
+            deadline = Instant::now() + wait;
         }
     }
 
@@ -604,7 +715,9 @@ impl AppServerSession {
             .and_then(Value::as_str)
             .map(str::to_owned)
         else {
-            events.emit(self.stream_event(CodexEventData::OtherMessage(message)));
+            if !self.handle_steering_response(&message, events) {
+                events.emit(self.stream_event(CodexEventData::OtherMessage(message)));
+            }
             return Step::Continue;
         };
         let params = message.payload.get("params").cloned();
@@ -621,9 +734,14 @@ impl AppServerSession {
             ("turn/completed", Some(details))
                 if protocol::turn_status(&details) == Some("interrupted") =>
             {
-                let reason = CodexError::TurnCancelled(details.clone());
+                // An interruption the operator asked for is a normal end of the turn.
+                let result = if self.steering.interrupt_requested {
+                    Ok(())
+                } else {
+                    Err(CodexError::TurnCancelled(details.clone()))
+                };
                 events.emit(self.stream_event(CodexEventData::TurnCancelled { message, details }));
-                Step::Done(Err(reason))
+                Step::Done(result)
             }
             ("turn/completed", _) => {
                 events.emit(self.stream_event(CodexEventData::TurnCompleted(message)));
@@ -640,6 +758,128 @@ impl AppServerSession {
                 Step::Done(Err(reason))
             }
             _ => self.handle_method(&method, message, issue, events).await,
+        }
+    }
+
+    /// Sends an operator command for the active turn (see [`Self::run_turn_steerable`]). The
+    /// response is handled when it arrives, in [`Self::handle_steering_response`].
+    async fn send_command(&mut self, command: OperatorCommand) {
+        if self.steering.interrupt_requested {
+            // The turn is ending; the command belongs to the next one.
+            self.steering.undelivered.push(command);
+            return;
+        }
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        if command.interrupt {
+            let request =
+                protocol::turn_interrupt_request(id, &self.thread_id, &self.steering.turn_id);
+            self.transport.send(&request).await;
+            self.steering.outstanding.insert(id, Outstanding::Interrupt);
+            self.steering.interrupt_requested = true;
+            // Its text is the next turn's prompt, whether or not the interrupt works.
+            self.steering.undelivered.push(command);
+        } else {
+            let request = protocol::turn_steer_request(
+                id,
+                &self.thread_id,
+                &self.steering.turn_id,
+                &command.text,
+            );
+            self.transport.send(&request).await;
+            self.steering
+                .outstanding
+                .insert(id, Outstanding::Steer(command));
+        }
+    }
+
+    /// Handles the response to a request from [`Self::send_command`]; `false` if `message` is
+    /// not one. Never logs the command text, only the server's error code.
+    fn handle_steering_response(&mut self, message: &StreamMessage, events: &EventSink) -> bool {
+        let Some(id) = message.payload.get("id").and_then(Value::as_i64) else {
+            return false;
+        };
+        let Some(outstanding) = self.steering.outstanding.remove(&id) else {
+            return false;
+        };
+        let response = protocol::match_response(&message.payload, id);
+        let code = match &response {
+            ResponseMatch::Error(error) => error.get("code").and_then(Value::as_i64),
+            _ => None,
+        };
+        let session_id = &self.steering.session_id;
+        match (outstanding, response) {
+            (Outstanding::Steer(command), ResponseMatch::Result(_)) => {
+                events.emit(self.stream_event(self.steer_notification(&command)));
+            }
+            (Outstanding::Steer(command), _) => {
+                tracing::warn!(
+                    "Codex refused turn/steer; message requeued for the next turn session_id={session_id} code={code:?} text_bytes={}",
+                    command.text.len()
+                );
+                self.steering.undelivered.push(command);
+            }
+            (Outstanding::Interrupt, ResponseMatch::Result(_)) => {}
+            (Outstanding::Interrupt, _) => {
+                tracing::warn!(
+                    "Codex refused turn/interrupt; the turn keeps running session_id={session_id} code={code:?}"
+                );
+                self.steering.interrupt_requested = false;
+            }
+        }
+        true
+    }
+
+    /// The accepted steer as a `turn/steer` notification (the request without its id).
+    fn steer_notification(&self, command: &OperatorCommand) -> CodexEventData {
+        let mut payload =
+            protocol::turn_steer_request(0, &self.thread_id, &self.steering.turn_id, &command.text);
+        if let Some(map) = payload.as_object_mut() {
+            map.remove("id");
+        }
+        let raw = payload.to_string();
+        CodexEventData::Notification(StreamMessage { payload, raw })
+    }
+
+    /// Ends the operator side of a turn: steers still unanswered are waited for after a clean
+    /// end (the server may answer a steer after it completed the turn), everything unconfirmed
+    /// or undelivered goes back to `inbox`.
+    async fn settle_steering(&mut self, clean: bool, events: &EventSink, inbox: &mut Inbox) {
+        let wait = Duration::from_millis(self.codex.read_timeout_ms);
+        while clean
+            && self
+                .steering
+                .outstanding
+                .values()
+                .any(|outstanding| matches!(outstanding, Outstanding::Steer(_)))
+        {
+            let Incoming::Line(line) = self.transport.next(wait).await else {
+                break;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let message = StreamMessage { payload, raw: line };
+            if !self.handle_steering_response(&message, events)
+                && message.payload.get("method").is_some_and(Value::is_string)
+            {
+                self.defer_message(message);
+            }
+        }
+        let mut unconfirmed: Vec<_> = self.steering.outstanding.drain().collect();
+        unconfirmed.sort_by_key(|(id, _)| *id);
+        for (_, outstanding) in unconfirmed {
+            if let Outstanding::Steer(command) = outstanding {
+                tracing::warn!(
+                    "Codex turn/steer unconfirmed at the end of the turn; message requeued session_id={} text_bytes={}",
+                    self.steering.session_id,
+                    command.text.len()
+                );
+                self.steering.undelivered.push(command);
+            }
+        }
+        for command in self.steering.undelivered.drain(..) {
+            inbox.requeue(command);
         }
     }
 

@@ -187,6 +187,10 @@ pub fn router(
             post(tasks::unblock).fallback(method_not_allowed),
         )
         .route(
+            "/api/v1/tasks/{id}/message",
+            post(tasks::message).fallback(method_not_allowed),
+        )
+        .route(
             "/api/v1/tasks/{id}/events",
             get(tasks::events).fallback(method_not_allowed),
         )
