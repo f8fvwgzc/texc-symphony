@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0008_task_retry.sql"),
     include_str!("migrations/0009_retry_read_failures.sql"),
     include_str!("migrations/0010_retry_continuations.sql"),
+    include_str!("migrations/0011_task_owner.sql"),
 ];
 
 /// PostgreSQL migrations (their own numbering; v1 is the SQLite schema up to 0005, later ones
@@ -33,6 +34,7 @@ const POSTGRES_MIGRATIONS: &[&str] = &[
     include_str!("migrations/postgres/0004_task_retry.sql"),
     include_str!("migrations/postgres/0005_retry_read_failures.sql"),
     include_str!("migrations/postgres/0006_retry_continuations.sql"),
+    include_str!("migrations/postgres/0007_task_owner.sql"),
 ];
 
 /// Schema version a fresh PostgreSQL database is migrated to.

@@ -39,6 +39,20 @@ pub const TICKET_TTL: Duration = Duration::from_secs(60);
 /// Outstanding tickets kept at most; the oldest is dropped beyond this.
 pub const MAX_TICKETS: usize = 1024;
 
+/// An authenticated caller: who they are and the claims a scheme chooses to expose.
+///
+/// Built from the bearer credential by [`Authenticator::authenticate`] and passed to an
+/// [`Authorizer`]. The `guard` middleware also stores it in the request extensions, so a handler
+/// can read it (the task API records the creating `principal` as a task's owner).
+#[derive(Debug, Clone)]
+pub struct Identity {
+    /// Stable identifier of the caller (a username, a token name, a JWT `sub`, ...).
+    pub principal: String,
+    /// Scheme-specific claims (a decoded JWT, say); [`serde_json::Value::Null`] when there are
+    /// none.
+    pub claims: serde_json::Value,
+}
+
 /// Verifies the bearer credential of an API request.
 ///
 /// [`StaticToken`] is the built-in implementation; another scheme (an OIDC/JWT verifier, say) can
@@ -47,6 +61,78 @@ pub const MAX_TICKETS: usize = 1024;
 pub trait Authenticator: Send + Sync + 'static {
     /// `true` when `bearer` (the value after `Authorization: Bearer `) is valid.
     async fn verify(&self, bearer: &str) -> bool;
+
+    /// The [`Identity`] of a valid `bearer`, or `None` when it is invalid.
+    ///
+    /// The default calls [`verify`](Authenticator::verify) and reports an opaque identity
+    /// (principal `"token"`, no claims) on success, so a token scheme needs no identity logic. A
+    /// scheme that knows the caller (an OIDC/JWT verifier) overrides this to populate the
+    /// principal and claims an [`Authorizer`] can use.
+    async fn authenticate(&self, bearer: &str) -> Option<Identity> {
+        self.verify(bearer).await.then(|| Identity {
+            principal: "token".to_owned(),
+            claims: serde_json::Value::Null,
+        })
+    }
+}
+
+/// An action a request performs, derived from its method and path (see [`Authorizer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Action {
+    /// Read orchestrator state, metrics, run history or the event stream.
+    ReadState,
+    /// Read tasks (list, one task, a task's events, or planning).
+    ReadTasks,
+    /// Create a task (`POST /api/v1/tasks`).
+    CreateTask,
+    /// Cancel a task.
+    CancelTask,
+    /// Unblock (re-queue) a task.
+    UnblockTask,
+    /// Pause or resume dispatch.
+    Pause,
+    /// Ask the orchestrator to poll now (`POST /api/v1/refresh`).
+    Refresh,
+}
+
+/// The task an [`Action`] targets, for an authorizer that scopes by task (e.g. to its owner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRef {
+    /// Task id from the path.
+    pub id: i64,
+    /// The task's recorded owner ([`Identity::principal`] of its creator), or `None` when it has
+    /// none or the store could not be read.
+    pub owner: Option<String>,
+}
+
+/// Decides whether an authenticated [`Identity`] may perform an [`Action`].
+///
+/// The default ([`AllowAll`]) permits everything, so authorization is off until a deployment
+/// supplies its own (for example an engine that evaluates Cedar policies) through
+/// [`Auth::with_authorizer`]. It is consulted only when the API authenticates requests; the local
+/// single-user mode stays fully open.
+#[async_trait]
+pub trait Authorizer: Send + Sync + 'static {
+    /// `true` when `identity` may perform `action`. `task` is set for task-scoped routes
+    /// (`/api/v1/tasks/{id}/...`).
+    async fn authorize(&self, identity: &Identity, action: Action, task: Option<&TaskRef>) -> bool;
+}
+
+/// The default [`Authorizer`]: permits every action (authorization disabled).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAll;
+
+#[async_trait]
+impl Authorizer for AllowAll {
+    async fn authorize(
+        &self,
+        _identity: &Identity,
+        _action: Action,
+        _task: Option<&TaskRef>,
+    ) -> bool {
+        true
+    }
 }
 
 /// A fixed API token (`server.api_token`). Only its SHA-256 digest is kept.
@@ -91,9 +177,14 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// How a server authenticates API requests: with one [`Authenticator`], or not at all (open API).
+///
+/// When authentication is on, an optional [`Authorizer`] decides each request's [`Action`]; unset,
+/// it defaults to [`AllowAll`], so behaviour is unchanged until a deployment installs one with
+/// [`with_authorizer`](Auth::with_authorizer).
 #[derive(Clone, Default)]
 pub struct Auth {
     authenticator: Option<Arc<dyn Authenticator>>,
+    authorizer: Option<Arc<dyn Authorizer>>,
 }
 
 impl Auth {
@@ -111,12 +202,30 @@ impl Auth {
     pub fn custom(authenticator: Arc<dyn Authenticator>) -> Self {
         Self {
             authenticator: Some(authenticator),
+            authorizer: None,
         }
+    }
+
+    /// Adds an [`Authorizer`] consulted for every authenticated request (replacing [`AllowAll`]).
+    /// No-op on a [`disabled`](Auth::disabled) `Auth`: the single-user mode is never authorized.
+    #[must_use]
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
     }
 
     /// `true` when requests must authenticate.
     pub fn is_enabled(&self) -> bool {
         self.authenticator.is_some()
+    }
+
+    /// `true` when `identity` may perform `action` on `task`. Unset authorizer permits everything
+    /// ([`AllowAll`]).
+    async fn authorize(&self, identity: &Identity, action: Action, task: Option<&TaskRef>) -> bool {
+        match &self.authorizer {
+            Some(authorizer) => authorizer.authorize(identity, action, task).await,
+            None => true,
+        }
     }
 }
 
@@ -124,17 +233,24 @@ impl fmt::Debug for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Auth")
             .field("enabled", &self.authenticator.is_some())
+            .field("authorizer", &self.authorizer.is_some())
             .finish()
+    }
+}
+
+/// Two optional trait-object `Arc`s are equal when both are unset or point at the same allocation.
+fn same_arc<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
 impl PartialEq for Auth {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.authenticator, &other.authenticator) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        same_arc(self.authenticator.as_ref(), other.authenticator.as_ref())
+            && same_arc(self.authorizer.as_ref(), other.authorizer.as_ref())
     }
 }
 
@@ -319,7 +435,11 @@ fn unauthorized() -> Response {
 }
 
 /// Host, Origin and authentication checks (see the module docs), in that order.
-pub(crate) async fn guard(State(app): State<AppState>, request: Request, next: Next) -> Response {
+pub(crate) async fn guard(
+    State(app): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let authority = request_authority(&request);
     if !app.hosts.allows(authority.as_deref()) {
         tracing::warn!(host = ?authority, "refusing request for a host that is not allowed");
@@ -353,12 +473,65 @@ pub(crate) async fn guard(State(app): State<AppState>, request: Request, next: N
     {
         return next.run(request).await;
     }
-    if let (Some(authenticator), Some(token)) = (&auth.authenticator, bearer(request.headers()))
-        && authenticator.verify(token).await
+    let token = bearer(request.headers()).map(str::to_owned);
+    if let (Some(authenticator), Some(token)) = (&auth.authenticator, token)
+        && let Some(identity) = authenticator.authenticate(&token).await
     {
+        // Derive the action and (for task-scoped routes) the target before mutating the request.
+        let action = action_for(request.method(), path);
+        let task = match task_id_of(path) {
+            Some(id) => Some(TaskRef {
+                id,
+                owner: task_owner(&app, id).await,
+            }),
+            None => None,
+        };
+        if !auth.authorize(&identity, action, task.as_ref()).await {
+            tracing::warn!(
+                principal = %identity.principal,
+                ?action,
+                path = request.uri().path(),
+                "refusing an unauthorized request"
+            );
+            return ApiError::Forbidden.into_response();
+        }
+        request.extensions_mut().insert(identity);
         return next.run(request).await;
     }
     unauthorized()
+}
+
+/// The task id of a `/api/v1/tasks/{id}` or `/api/v1/tasks/{id}/<action>` path.
+fn task_id_of(path: &str) -> Option<i64> {
+    let rest = path.strip_prefix("/api/v1/tasks/")?;
+    let first = rest.split('/').next()?;
+    first.parse::<i64>().ok().filter(|id| *id >= 1)
+}
+
+/// The task's recorded owner, or `None` when it has none, is unknown, or the store is disabled.
+async fn task_owner(app: &AppState, id: i64) -> Option<String> {
+    app.store
+        .get_task(id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|task| task.owner)
+}
+
+/// The [`Action`] a request performs, from its method and path. Task-scoped routes keep their id
+/// in a [`TaskRef`]; this only names the verb.
+fn action_for(method: &Method, path: &str) -> Action {
+    let post = *method == Method::POST;
+    match path {
+        "/api/v1/refresh" => Action::Refresh,
+        "/api/v1/pause" | "/api/v1/resume" => Action::Pause,
+        "/api/v1/tasks" if post => Action::CreateTask,
+        _ if post && path.ends_with("/cancel") => Action::CancelTask,
+        _ if post && path.ends_with("/unblock") => Action::UnblockTask,
+        "/api/v1/tasks" | "/api/v1/tasks/plan" => Action::ReadTasks,
+        _ if task_id_of(path).is_some() => Action::ReadTasks,
+        _ => Action::ReadState,
+    }
 }
 
 /// Outstanding SSE tickets (single use, [`TICKET_TTL`]).

@@ -1260,7 +1260,7 @@ components:
 
     Task:
       type: object
-      required: [id, identifier, title, prompt, repo, branch, backend, limits, metadata, depends_on, status, result, error, attempts, retry, failed_attempts, next_attempt_at, created_at, updated_at, started_at, finished_at]
+      required: [id, identifier, title, prompt, repo, branch, backend, limits, metadata, owner, depends_on, status, result, error, attempts, retry, failed_attempts, next_attempt_at, created_at, updated_at, started_at, finished_at]
       additionalProperties: false
       properties:
         id: { type: integer, minimum: 1 }
@@ -1272,6 +1272,7 @@ components:
         backend: { type: [string, 'null'] }
         limits: { $ref: '#/components/schemas/TaskLimits' }
         metadata: { type: [object, 'null'] }
+        owner: { type: [string, 'null'], description: 'Principal that created the task (the authenticated identity); `null` in single-user mode. Server-set, not a request field.' }
         depends_on:
           type: array
           items: { type: integer, minimum: 1 }

@@ -1608,6 +1608,11 @@ Authentication (Symphony):
   why. An implementation MAY support other credential schemes behind the same header.
 - With no credentials configured the API is open, the local single-user mode, allowed only on a
   loopback address; any other listen address requires a token.
+- An implementation MAY authorize authenticated requests: once a caller is identified, an optional
+  per-request authorization decision (over the action and, for task routes, the target task) MAY
+  refuse it with `403`. The default is allow-all, so authorization is off unless a deployment
+  supplies a policy; the single-user mode is never authorized. A task created through the task API
+  MAY record its creating principal (its `owner`).
 - Changes to HTTP listener settings (for example `server.port`) do not need to hot-rebind;
   restart-required behavior is conformant.
 
