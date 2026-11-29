@@ -1,17 +1,12 @@
-//! Request security: authentication (Tutela tokens, and the legacy API token during its
-//! window), the `Host` allow-list (DNS rebinding), the `Origin` check for writes (CSRF), and
-//! single-use stream tickets for `EventSource` streams.
+//! Request security: authentication (a bearer token), the `Host` allow-list (DNS rebinding), the
+//! `Origin` check for writes (CSRF), and single-use stream tickets for `EventSource` streams.
 //!
 //! * **Authentication** applies to `/api/*` except `GET /api/v1/health` and
-//!   `GET /api/openapi.json`. Clients send `Authorization: Bearer <token>`:
-//!   - a Tutela access token for `aud=symphony` ([`Auth::tutela`]), checked by `tutela-sdk`'s
-//!     axum layer ([`tutela_sdk::http::AuthLayer`], which also puts the caller's
-//!     [`tutela_sdk::Identity`] in the request extensions);
-//!   - during the transition, the legacy `server.api_token` ([`StaticToken`], SHA-256 digests
-//!     compared in constant time) while `server.legacy_api_token` is on; each process logs one
-//!     deprecation warning when it is first used.
+//!   `GET /api/openapi.json`. Clients send `Authorization: Bearer <token>`: the configured
+//!   `server.api_token` ([`StaticToken`], SHA-256 digests compared in constant time), or any
+//!   other credential an [`Authenticator`] verifies ([`Auth::custom`]).
 //!
-//!   Without either the API is open: the local single-user mode, which [`crate::serve`] only
+//!   Without a token the API is open: the local single-user mode, which [`crate::serve`] only
 //!   allows on a loopback address.
 //! * **Stream tickets**: a browser `EventSource` cannot send headers, and no credential may sit
 //!   in a URL. An authenticated client asks `POST /api/v1/events/tickets`, which sets a
@@ -29,17 +24,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Request, State};
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
-use tower::{Layer, ServiceExt};
-use tutela_sdk::Verifier;
-use tutela_sdk::http::{AuthLayer, Protocol};
 
 use crate::app::{AppState, is_stream_path};
 use crate::error::ApiError;
@@ -49,14 +39,100 @@ pub const TICKET_TTL: Duration = Duration::from_secs(60);
 /// Outstanding tickets kept at most; the oldest is dropped beyond this.
 pub const MAX_TICKETS: usize = 1024;
 
+/// An authenticated caller: who they are and the claims a scheme chooses to expose.
+///
+/// Built from the bearer credential by [`Authenticator::authenticate`] and passed to an
+/// [`Authorizer`]. The `guard` middleware also stores it in the request extensions, so a handler
+/// can read it (the task API records the creating `principal` as a task's owner).
+#[derive(Debug, Clone)]
+pub struct Identity {
+    /// Stable identifier of the caller (a username, a token name, a JWT `sub`, ...).
+    pub principal: String,
+    /// Scheme-specific claims (a decoded JWT, say); [`serde_json::Value::Null`] when there are
+    /// none.
+    pub claims: serde_json::Value,
+}
+
 /// Verifies the bearer credential of an API request.
 ///
-/// [`StaticToken`] is the built-in implementation; an OIDC/JWT verifier can implement this trait
-/// and be passed as [`Auth::custom`].
+/// [`StaticToken`] is the built-in implementation; another scheme (an OIDC/JWT verifier, say) can
+/// implement this trait and be passed as [`Auth::custom`].
 #[async_trait]
 pub trait Authenticator: Send + Sync + 'static {
     /// `true` when `bearer` (the value after `Authorization: Bearer `) is valid.
     async fn verify(&self, bearer: &str) -> bool;
+
+    /// The [`Identity`] of a valid `bearer`, or `None` when it is invalid.
+    ///
+    /// The default calls [`verify`](Authenticator::verify) and reports an opaque identity
+    /// (principal `"token"`, no claims) on success, so a token scheme needs no identity logic. A
+    /// scheme that knows the caller (an OIDC/JWT verifier) overrides this to populate the
+    /// principal and claims an [`Authorizer`] can use.
+    async fn authenticate(&self, bearer: &str) -> Option<Identity> {
+        self.verify(bearer).await.then(|| Identity {
+            principal: "token".to_owned(),
+            claims: serde_json::Value::Null,
+        })
+    }
+}
+
+/// An action a request performs, derived from its method and path (see [`Authorizer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Action {
+    /// Read orchestrator state, metrics, run history or the event stream.
+    ReadState,
+    /// Read tasks (list, one task, a task's events, or planning).
+    ReadTasks,
+    /// Create a task (`POST /api/v1/tasks`).
+    CreateTask,
+    /// Cancel a task.
+    CancelTask,
+    /// Unblock (re-queue) a task.
+    UnblockTask,
+    /// Pause or resume dispatch.
+    Pause,
+    /// Ask the orchestrator to poll now (`POST /api/v1/refresh`).
+    Refresh,
+}
+
+/// The task an [`Action`] targets, for an authorizer that scopes by task (e.g. to its owner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRef {
+    /// Task id from the path.
+    pub id: i64,
+    /// The task's recorded owner ([`Identity::principal`] of its creator), or `None` when it has
+    /// none or the store could not be read.
+    pub owner: Option<String>,
+}
+
+/// Decides whether an authenticated [`Identity`] may perform an [`Action`].
+///
+/// The default ([`AllowAll`]) permits everything, so authorization is off until a deployment
+/// supplies its own (for example an engine that evaluates Cedar policies) through
+/// [`Auth::with_authorizer`]. It is consulted only when the API authenticates requests; the local
+/// single-user mode stays fully open.
+#[async_trait]
+pub trait Authorizer: Send + Sync + 'static {
+    /// `true` when `identity` may perform `action`. `task` is set for task-scoped routes
+    /// (`/api/v1/tasks/{id}/...`).
+    async fn authorize(&self, identity: &Identity, action: Action, task: Option<&TaskRef>) -> bool;
+}
+
+/// The default [`Authorizer`]: permits every action (authorization disabled).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAll;
+
+#[async_trait]
+impl Authorizer for AllowAll {
+    async fn authorize(
+        &self,
+        _identity: &Identity,
+        _action: Action,
+        _task: Option<&TaskRef>,
+    ) -> bool {
+        true
+    }
 }
 
 /// A fixed API token (`server.api_token`). Only its SHA-256 digest is kept.
@@ -100,12 +176,15 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// How a server authenticates API requests: Tutela tokens, a legacy credential, both, or
-/// neither (open API).
+/// How a server authenticates API requests: with one [`Authenticator`], or not at all (open API).
+///
+/// When authentication is on, an optional [`Authorizer`] decides each request's [`Action`]; unset,
+/// it defaults to [`AllowAll`], so behaviour is unchanged until a deployment installs one with
+/// [`with_authorizer`](Auth::with_authorizer).
 #[derive(Clone, Default)]
 pub struct Auth {
-    tutela: Option<Arc<Verifier>>,
-    legacy: Option<Arc<dyn Authenticator>>,
+    authenticator: Option<Arc<dyn Authenticator>>,
+    authorizer: Option<Arc<dyn Authorizer>>,
 }
 
 impl Auth {
@@ -114,76 +193,64 @@ impl Auth {
         Self::default()
     }
 
-    /// Tutela access tokens for `aud=symphony`, checked by `verifier`
-    /// ([`crate::tutela::verifier`]).
-    pub fn tutela(verifier: Arc<Verifier>) -> Self {
-        Self {
-            tutela: Some(verifier),
-            legacy: None,
-        }
-    }
-
-    /// The legacy fixed bearer token only.
+    /// One fixed bearer token (`server.api_token`).
     pub fn token(token: &str) -> Self {
-        Self::disabled().with_legacy_token(token)
-    }
-
-    /// Also accepts the legacy fixed bearer token (`server.api_token` while
-    /// `server.legacy_api_token` is on).
-    pub fn with_legacy_token(self, token: &str) -> Self {
-        self.with_legacy(Arc::new(StaticToken::new(token)))
-    }
-
-    /// Also accepts credentials `authenticator` verifies (a legacy scheme).
-    pub fn with_legacy(mut self, authenticator: Arc<dyn Authenticator>) -> Self {
-        self.legacy = Some(authenticator);
-        self
+        Self::custom(Arc::new(StaticToken::new(token)))
     }
 
     /// Any [`Authenticator`] alone.
     pub fn custom(authenticator: Arc<dyn Authenticator>) -> Self {
-        Self::disabled().with_legacy(authenticator)
+        Self {
+            authenticator: Some(authenticator),
+            authorizer: None,
+        }
+    }
+
+    /// Adds an [`Authorizer`] consulted for every authenticated request (replacing [`AllowAll`]).
+    /// No-op on a [`disabled`](Auth::disabled) `Auth`: the single-user mode is never authorized.
+    #[must_use]
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
     }
 
     /// `true` when requests must authenticate.
     pub fn is_enabled(&self) -> bool {
-        self.tutela.is_some() || self.legacy.is_some()
+        self.authenticator.is_some()
     }
 
-    /// `true` when Tutela tokens are accepted.
-    pub fn accepts_tutela(&self) -> bool {
-        self.tutela.is_some()
-    }
-
-    /// `true` when a legacy credential is accepted.
-    pub fn accepts_legacy(&self) -> bool {
-        self.legacy.is_some()
+    /// `true` when `identity` may perform `action` on `task`. Unset authorizer permits everything
+    /// ([`AllowAll`]).
+    async fn authorize(&self, identity: &Identity, action: Action, task: Option<&TaskRef>) -> bool {
+        match &self.authorizer {
+            Some(authorizer) => authorizer.authorize(identity, action, task).await,
+            None => true,
+        }
     }
 }
 
 impl fmt::Debug for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Auth")
-            .field("tutela", &self.tutela.is_some())
-            .field("legacy", &self.legacy.is_some())
+            .field("enabled", &self.authenticator.is_some())
+            .field("authorizer", &self.authorizer.is_some())
             .finish()
+    }
+}
+
+/// Two optional trait-object `Arc`s are equal when both are unset or point at the same allocation.
+fn same_arc<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
 impl PartialEq for Auth {
     fn eq(&self, other: &Self) -> bool {
-        let same =
-            |a: Option<&Arc<dyn Authenticator>>, b: Option<&Arc<dyn Authenticator>>| match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            };
-        let same_tutela = match (&self.tutela, &other.tutela) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        same_tutela && same(self.legacy.as_ref(), other.legacy.as_ref())
+        same_arc(self.authenticator.as_ref(), other.authenticator.as_ref())
+            && same_arc(self.authorizer.as_ref(), other.authorizer.as_ref())
     }
 }
 
@@ -358,31 +425,6 @@ pub(crate) fn authority_of(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Logs, once per process, that the legacy API token was used.
-fn warn_legacy_use() {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            "A request authenticated with the legacy API token (server.api_token). It is \
-             deprecated: move callers to Tutela tokens for aud=symphony (server.tutela); \
-             server.legacy_api_token defaults to false in the next release"
-        );
-    }
-}
-
-/// Runs `tutela-sdk`'s axum layer around the rest of the stack: a refusal is symphony's 401.
-async fn tutela_layer(verifier: &Arc<Verifier>, request: Request, next: Next) -> Response {
-    let service = AuthLayer::new(Arc::clone(verifier), Protocol::Http).layer(next);
-    let response = match service.oneshot(request).await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
-    if response.status() == StatusCode::UNAUTHORIZED {
-        return unauthorized();
-    }
-    response
-}
-
 fn unauthorized() -> Response {
     let mut response = ApiError::Unauthorized.into_response();
     response.headers_mut().insert(
@@ -393,7 +435,11 @@ fn unauthorized() -> Response {
 }
 
 /// Host, Origin and authentication checks (see the module docs), in that order.
-pub(crate) async fn guard(State(app): State<AppState>, request: Request, next: Next) -> Response {
+pub(crate) async fn guard(
+    State(app): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let authority = request_authority(&request);
     if !app.hosts.allows(authority.as_deref()) {
         tracing::warn!(host = ?authority, "refusing request for a host that is not allowed");
@@ -427,16 +473,64 @@ pub(crate) async fn guard(State(app): State<AppState>, request: Request, next: N
     {
         return next.run(request).await;
     }
-    if let (Some(legacy), Some(token)) = (&auth.legacy, bearer(request.headers()))
-        && legacy.verify(token).await
+    let token = bearer(request.headers()).map(str::to_owned);
+    if let (Some(authenticator), Some(token)) = (&auth.authenticator, token)
+        && let Some(identity) = authenticator.authenticate(&token).await
     {
-        warn_legacy_use();
+        // Derive the action and (for task-scoped routes) the target before mutating the request.
+        let action = action_for(request.method(), path);
+        let task = match task_id_of(path) {
+            Some(id) => Some(TaskRef {
+                id,
+                owner: task_owner(&app, id).await,
+            }),
+            None => None,
+        };
+        if !auth.authorize(&identity, action, task.as_ref()).await {
+            tracing::warn!(
+                principal = %identity.principal,
+                ?action,
+                path = request.uri().path(),
+                "refusing an unauthorized request"
+            );
+            return ApiError::Forbidden.into_response();
+        }
+        request.extensions_mut().insert(identity);
         return next.run(request).await;
     }
-    if let Some(verifier) = &auth.tutela {
-        tutela_layer(verifier, request, next).await
-    } else {
-        unauthorized()
+    unauthorized()
+}
+
+/// The task id of a `/api/v1/tasks/{id}` or `/api/v1/tasks/{id}/<action>` path.
+fn task_id_of(path: &str) -> Option<i64> {
+    let rest = path.strip_prefix("/api/v1/tasks/")?;
+    let first = rest.split('/').next()?;
+    first.parse::<i64>().ok().filter(|id| *id >= 1)
+}
+
+/// The task's recorded owner, or `None` when it has none, is unknown, or the store is disabled.
+async fn task_owner(app: &AppState, id: i64) -> Option<String> {
+    app.store
+        .get_task(id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|task| task.owner)
+}
+
+/// The [`Action`] a request performs, from its method and path. Task-scoped routes keep their id
+/// in a [`TaskRef`]; this only names the verb.
+fn action_for(method: &Method, path: &str) -> Action {
+    let post = *method == Method::POST;
+    match path {
+        "/api/v1/refresh" => Action::Refresh,
+        "/api/v1/pause" | "/api/v1/resume" => Action::Pause,
+        "/api/v1/tasks" if post => Action::CreateTask,
+        _ if post && path.ends_with("/cancel") => Action::CancelTask,
+        _ if post && path.ends_with("/unblock") => Action::UnblockTask,
+        "/api/v1/tasks" | "/api/v1/tasks/plan" => Action::ReadTasks,
+        _ if task_id_of(path).is_some() => Action::ReadTasks,
+        _ => Action::ReadState,
     }
 }
 
@@ -566,8 +660,6 @@ mod tests {
         assert!(!token.verify("").await);
         assert!(!format!("{token:?}").contains("horse"));
         assert!(Auth::token("x").is_enabled());
-        assert!(Auth::token("x").accepts_legacy());
-        assert!(!Auth::token("x").accepts_tutela());
         assert!(!Auth::disabled().is_enabled());
     }
 

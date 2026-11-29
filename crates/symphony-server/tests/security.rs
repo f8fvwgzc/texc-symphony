@@ -3,14 +3,19 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::{Harness, SseReader, envelope, static_snapshot};
 use serde_json::Value;
 use symphony_server::testing::StaticControlPlane;
-use symphony_server::{Auth, ServerConfig, ServerError, serve};
+use symphony_server::{
+    Action, Auth, Authenticator, Authorizer, Identity, ServerConfig, ServerError, StaticToken,
+    TaskRef, serve,
+};
 use symphony_store::Store;
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +56,149 @@ async fn status_and_json(
 
 fn bearer() -> String {
     format!("Bearer {TOKEN}")
+}
+
+/// `POST /api/v1/tasks` with a JSON body.
+fn post_task(headers: &[(&str, &str)], body: &str) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/tasks")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::from(body.to_owned())).unwrap()
+}
+
+/// An authorizer that denies one action and allows the rest.
+struct DenyAction(Action);
+
+#[async_trait]
+impl Authorizer for DenyAction {
+    async fn authorize(&self, _: &Identity, action: Action, _: Option<&TaskRef>) -> bool {
+        action != self.0
+    }
+}
+
+/// An authorizer that allows everything and counts how often it was consulted.
+#[derive(Default)]
+struct CountingAuthorizer(AtomicUsize);
+
+#[async_trait]
+impl Authorizer for CountingAuthorizer {
+    async fn authorize(&self, _: &Identity, _: Action, _: Option<&TaskRef>) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// An authenticator that accepts [`TOKEN`] and reports a fixed principal.
+struct NamedToken(&'static str);
+
+#[async_trait]
+impl Authenticator for NamedToken {
+    async fn verify(&self, bearer: &str) -> bool {
+        bearer == TOKEN
+    }
+
+    async fn authenticate(&self, bearer: &str) -> Option<Identity> {
+        (bearer == TOKEN).then(|| Identity {
+            principal: self.0.to_owned(),
+            claims: Value::Null,
+        })
+    }
+}
+
+fn authz(auth: Auth) -> Harness {
+    Harness::with(
+        StaticControlPlane::new(Ok(static_snapshot())),
+        Store::open_in_memory().unwrap(),
+        ServerConfig {
+            auth,
+            ..ServerConfig::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn an_authorizer_denies_one_action_while_the_rest_work() {
+    let harness =
+        authz(Auth::token(TOKEN).with_authorizer(Arc::new(DenyAction(Action::CancelTask))));
+    // Creating a task is allowed.
+    let (status, _, body) = status_and_json(
+        &harness,
+        post_task(&[("authorization", &bearer())], r#"{"prompt":"work"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["id"].as_i64().unwrap();
+    // Reading tasks is allowed.
+    let (status, _, _) = status_and_json(
+        &harness,
+        request(
+            Method::GET,
+            "/api/v1/tasks",
+            &[("authorization", &bearer())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Cancelling is denied with the forbidden envelope.
+    let (status, _, body) = status_and_json(
+        &harness,
+        request(
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/cancel"),
+            &[("authorization", &bearer())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, envelope("forbidden", "Not authorized"));
+}
+
+#[tokio::test]
+async fn the_authenticated_identity_becomes_the_task_owner() {
+    let harness = authz(Auth::custom(Arc::new(NamedToken("alice"))));
+    let (status, _, body) = status_and_json(
+        &harness,
+        post_task(&[("authorization", &bearer())], r#"{"prompt":"work"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        body["owner"], "alice",
+        "the identity's principal reaches the handler"
+    );
+}
+
+#[tokio::test]
+async fn single_user_mode_never_consults_the_authorizer() {
+    let authorizer = Arc::new(CountingAuthorizer::default());
+    // Authentication is off: any authorizer is ignored and every route stays open.
+    let harness = authz(Auth::disabled().with_authorizer(authorizer.clone()));
+    let (status, _, _) = status_and_json(&harness, post_task(&[], r#"{"prompt":"work"}"#)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) =
+        status_and_json(&harness, request(Method::GET, "/api/v1/tasks", &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) =
+        status_and_json(&harness, request(Method::POST, "/api/v1/refresh", &[])).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        authorizer.0.load(Ordering::SeqCst),
+        0,
+        "the authorizer is never consulted in single-user mode"
+    );
+}
+
+#[tokio::test]
+async fn the_default_authenticate_mirrors_verify() {
+    let token = StaticToken::new(TOKEN);
+    let identity = token.authenticate(TOKEN).await.expect("a good token");
+    assert_eq!(identity.principal, "token");
+    assert_eq!(identity.claims, Value::Null);
+    assert!(token.authenticate("wrong").await.is_none(), "a bad token");
 }
 
 #[tokio::test]

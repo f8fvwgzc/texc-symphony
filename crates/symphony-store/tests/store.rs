@@ -1068,6 +1068,33 @@ async fn tasks_move_through_their_lifecycle() {
 }
 
 #[tokio::test]
+async fn tasks_round_trip_their_owner() {
+    use symphony_store::{NewTask, TaskQuery};
+    let store = memory();
+    let owned = store
+        .create_task(NewTask {
+            prompt: "owned".into(),
+            owner: Some("alice".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(owned.owner.as_deref(), Some("alice"));
+    // A task created without an owner (the single-user mode) has none.
+    let anon = store.create_task(task("anonymous")).await.unwrap();
+    assert_eq!(anon.owner, None);
+
+    // The owner survives get and list, not just the create response.
+    assert_eq!(
+        store.get_task(owned.id).await.unwrap().unwrap().owner,
+        Some("alice".into())
+    );
+    let page = store.list_tasks(TaskQuery::default()).await.unwrap();
+    let fetched = page.tasks.iter().find(|t| t.id == owned.id).unwrap();
+    assert_eq!(fetched.owner.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
 async fn interrupted_tasks_are_queued_again_and_a_disabled_store_holds_none() {
     use symphony_store::TaskStatus;
     let store = memory();

@@ -27,8 +27,6 @@ tokio-util = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true, features = ["catch-panic", "compression-br", "compression-gzip", "cors", "normalize-path", "request-id", "set-header", "trace", "util"] }
 tracing = { workspace = true }
-tutela-contracts = { workspace = true }
-tutela-sdk = { workspace = true }
 
 [build-dependencies]
 hex = { workspace = true }
@@ -37,6 +35,7 @@ serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 jsonschema = { version = "0.60.2", default-features = false }

@@ -195,6 +195,8 @@ fn validate(app: &AppState, request: CreateTask) -> Result<NewTask, ApiError> {
             timeout_ms: limits.timeout_ms,
         },
         metadata: request.metadata,
+        // Server-set from the authenticated identity in the `create` handler, never the request.
+        owner: None,
         depends_on,
         retry,
     })
@@ -208,12 +210,18 @@ fn task_id(path: Result<Path<String>, PathRejection>) -> Result<i64, ApiError> {
 }
 
 /// `POST /api/v1/tasks`: 201 with the queued task.
+///
+/// `identity` is present only when the HTTP API authenticates requests (the `guard` middleware
+/// puts it in the request extensions). The task's `owner` is set from its principal; in
+/// single-user mode there is no identity and the task has no owner.
 pub(crate) async fn create(
     State(app): State<AppState>,
+    identity: Option<axum::Extension<crate::security::Identity>>,
     body: Result<Json<CreateTask>, JsonRejection>,
 ) -> Result<(StatusCode, Json<TaskRecord>), ApiError> {
     let store = enabled_store(&app)?.clone();
-    let task = validate(&app, json_body(body)?)?;
+    let mut task = validate(&app, json_body(body)?)?;
+    task.owner = identity.map(|axum::Extension(identity)| identity.principal);
     let task = store.create_task(task).await?;
     tracing::info!(task_id = task.id, "Task queued");
     // Best effort: without an orchestrator the task waits for the next poll.

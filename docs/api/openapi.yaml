@@ -34,13 +34,9 @@ info:
 
     * **Authentication.** Every `/api/*` request except `GET /api/v1/health` and
       `GET /api/openapi.json` needs `Authorization: Bearer <token>`, or answers `401`
-      `unauthorized` with `WWW-Authenticate: Bearer realm="symphony"`. The token is a Tutela
-      access token issued for exactly one audience, `symphony`, by an issuer of `server.tutela`
-      for a tenant it may speak for (a service-account key or `client_credentials` token).
-      Delegated agent tokens (`agent+jwt`) are refused until Tutela Phase B. During the
-      transition the legacy API token (`server.api_token` / `SYMPHONY_API_TOKEN`) is accepted too
-      while `server.legacy_api_token` is on (deprecated; off by default from the next release).
-      Without either the API is open, the local single-user mode, and Symphony refuses to bind
+      `unauthorized` with `WWW-Authenticate: Bearer realm="symphony"`. The token is the configured
+      `server.api_token` (`SYMPHONY_API_TOKEN`). Without one the API is open, the local
+      single-user mode, and Symphony refuses to bind
       anything but a loopback address (`auth_required` at startup). The dashboard shell and its
       assets are public; the dashboard asks for a token.
     * **Stream tickets.** A browser `EventSource` cannot send headers, and no credential is ever
@@ -241,7 +237,7 @@ paths:
                 $ref: '#/components/schemas/Health'
               example:
                 status: ok
-                version: 0.1.0
+                version: 0.0.1
                 uptime_seconds: 3725
                 store: sqlite
                 auth_required: true
@@ -783,8 +779,7 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: A Tutela access token for exactly `aud=symphony` from an issuer and tenant of `server.tutela`; during the transition also the legacy API token (`server.api_token` / `SYMPHONY_API_TOKEN`) while `server.legacy_api_token` is on. Not required in the local single-user mode (no credentials configured, loopback only).
+      description: The configured `server.api_token` (`SYMPHONY_API_TOKEN`). Not required in the local single-user mode (no token configured, loopback only).
 
   parameters:
     TaskId:
@@ -1265,7 +1260,7 @@ components:
 
     Task:
       type: object
-      required: [id, identifier, title, prompt, repo, branch, backend, limits, metadata, depends_on, status, result, error, attempts, retry, failed_attempts, next_attempt_at, created_at, updated_at, started_at, finished_at]
+      required: [id, identifier, title, prompt, repo, branch, backend, limits, metadata, owner, depends_on, status, result, error, attempts, retry, failed_attempts, next_attempt_at, created_at, updated_at, started_at, finished_at]
       additionalProperties: false
       properties:
         id: { type: integer, minimum: 1 }
@@ -1277,6 +1272,7 @@ components:
         backend: { type: [string, 'null'] }
         limits: { $ref: '#/components/schemas/TaskLimits' }
         metadata: { type: [object, 'null'] }
+        owner: { type: [string, 'null'], description: 'Principal that created the task (the authenticated identity); `null` in single-user mode. Server-set, not a request field.' }
         depends_on:
           type: array
           items: { type: integer, minimum: 1 }
